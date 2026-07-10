@@ -1,0 +1,443 @@
+"""
+backtest_orb.py — Opening Range Breakout (ORB) strategy backtest
+
+Simulates the exact live strategy in mt4/scalp_trader.py:
+  - one bracket/day at NYSE open (9:30 AM ET, DST-aware)
+  - reference candle = 9:29:00-9:29:59 ET (closes exactly at the open; the
+    live bot pre-stages account data at ~9:29 and fires the brackets ~1s
+    after the bell — matches mt4/scalp_trader.py)
+  - buy-stop ORB_BUFFER_POINTS above its high, sell-stop ORB_BUFFER_POINTS
+    below its low, on XAU/USD + NAS100 + US30
+  - initial SL = opposite side of the reference range
+  - unfilled brackets expire after ORB_WINDOW_MINUTES
+  - no TP; breakeven at BREAKEVEN_PCT, then checkpoint trail at
+    CHECKPOINT_PCT, locked in once price gives back PULLBACK_FRAC of one
+    checkpoint's distance from peak (approximated at 1-min bar resolution —
+    OANDA history is bar data, the live bot polls mid-price every ~1s)
+
+Usage:
+  python backtest_orb.py --days 30
+  python backtest_orb.py --start 2025-07-06 --end 2026-07-06
+  python backtest_orb.py --start 2025-07-06 --end 2026-07-06 --s5
+
+--s5 replays the fill window on 5-second OANDA candles instead of 1-minute
+bars, modelling what the live bot actually does:
+  - orders are NOT live during the first ~5s after the bell (placement
+    happens ~9:30:01; the 9:30:00-05 S5 bar is treated as pre-placement)
+  - the wrong-side guard: any level traded through during that pre-placement
+    bar is skipped for the day, exactly like the live mid-price check
+Exits still run on 1-min bars (trades last minutes-to-hours; the S5 detail
+only matters in the first seconds).
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+from dotenv import load_dotenv
+
+load_dotenv()
+sys.path.insert(0, str(Path(__file__).parent))
+
+from data.oanda_candles import fetch_historical_range
+from mt4.scalp_trader import SYMBOLS, BREAKEVEN_PCT, CHECKPOINT_PCT, PULLBACK_FRAC
+from config import ORB_RISK_PCT, ORB_BUFFER_POINTS, ORB_WINDOW_MINUTES
+
+UTC   = timezone.utc
+NY_TZ = ZoneInfo("America/New_York")
+
+INITIAL_BALANCE = 500.0
+
+
+@dataclass
+class OrbTrade:
+    day:          str
+    symbol:       str
+    direction:    str
+    entry:        float
+    sl:           float
+    exit_price:   float
+    pnl_r:        float
+    exit_reason:  str
+    minutes_held: float
+
+
+def _ny_open_utc(d: date) -> datetime:
+    ny_dt = datetime(d.year, d.month, d.day, 9, 30, tzinfo=NY_TZ)
+    return ny_dt.astimezone(UTC)
+
+
+def _fetch_s5_window(symbol: str, start: datetime, end: datetime, api_key: str, env_flag: str) -> pd.DataFrame:
+    """One OANDA request for the S5 candles between start and end (UTC)."""
+    from data.oanda_candles import _get_with_retry, _base_url, _SYMBOL_MAP
+
+    instrument = _SYMBOL_MAP.get(symbol, symbol.replace("/", "_"))
+    resp = _get_with_retry(
+        f"{_base_url(env_flag)}/v3/instruments/{instrument}/candles",
+        headers={"Authorization": f"Bearer {api_key}"},
+        params={
+            "from":        start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "to":          end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "granularity": "S5",
+            "price":       "M",
+        },
+    )
+    resp.raise_for_status()
+    candles = [c for c in resp.json().get("candles", []) if c.get("complete")]
+    if not candles:
+        return pd.DataFrame()
+    rows = [{
+        "datetime": c["time"],
+        "open":  float(c["mid"]["o"]),
+        "high":  float(c["mid"]["h"]),
+        "low":   float(c["mid"]["l"]),
+        "close": float(c["mid"]["c"]),
+    } for c in candles]
+    df = pd.DataFrame(rows)
+    df["datetime"] = pd.to_datetime(df["datetime"], utc=True)
+    return df.set_index("datetime").sort_index()
+
+
+def _build_s5_data(symbol: str, start_dt: datetime, end_dt: datetime,
+                   api_key: str, env_flag: str, cache_dir: Path) -> pd.DataFrame:
+    """S5 candles for every trading day's fill window, cached as one parquet."""
+    safe_sym   = symbol.replace("/", "")
+    cache_file = cache_dir / f"{safe_sym}_s5open_{start_dt.date()}_{end_dt.date()}.parquet"
+    if cache_file.exists():
+        df = pd.read_parquet(cache_file)
+        print(f"  {symbol}: {len(df):,} S5 bars (cached)")
+        return df
+
+    frames: list[pd.DataFrame] = []
+    d = start_dt.date()
+    fetched = 0
+    while d <= end_dt.date():
+        if d.weekday() < 5:
+            open_utc = _ny_open_utc(d)
+            try:
+                win = _fetch_s5_window(
+                    symbol, open_utc,
+                    open_utc + timedelta(minutes=ORB_WINDOW_MINUTES + 1),
+                    api_key, env_flag,
+                )
+                if not win.empty:
+                    frames.append(win)
+            except Exception as e:
+                print(f"\n  {symbol} {d}: S5 fetch failed — {e}")
+            fetched += 1
+            if fetched % 25 == 0:
+                print(f"  {symbol}: {fetched} days fetched...", flush=True)
+        d += timedelta(days=1)
+
+    df = pd.concat(frames).sort_index() if frames else pd.DataFrame()
+    if not df.empty:
+        df.to_parquet(cache_file)
+    print(f"  {symbol}: {len(df):,} S5 bars fetched")
+    return df
+
+
+def _find_fill_s5(df_1m: pd.DataFrame, df_s5: pd.DataFrame, open_utc: datetime):
+    """S5-resolution fill search modelling live placement latency + guard.
+    Returns (direction, entry, initial_sl, fill_ts) or None."""
+    ref = df_1m[df_1m.index == open_utc - timedelta(minutes=1)]
+    if ref.empty:
+        return None
+
+    o_high = float(ref["high"].iloc[0])
+    o_low  = float(ref["low"].iloc[0])
+    buy_price  = o_high + ORB_BUFFER_POINTS
+    sell_price = o_low  - ORB_BUFFER_POINTS
+
+    # Orders go live ~9:30:01; the S5 bar starting at 9:30:00 is treated as
+    # pre-placement. Wrong-side guard: a level traded through before the
+    # orders existed is skipped for the day (live: the mid-price check).
+    live_from  = open_utc + timedelta(seconds=5)
+    window_end = open_utc + timedelta(minutes=ORB_WINDOW_MINUTES)
+
+    pre = df_s5[(df_s5.index >= open_utc) & (df_s5.index < live_from)]
+    buy_dead  = bool((pre["high"] >= buy_price).any()) if not pre.empty else False
+    sell_dead = bool((pre["low"]  <= sell_price).any()) if not pre.empty else False
+    if buy_dead and sell_dead:
+        return None
+
+    window = df_s5[(df_s5.index >= live_from) & (df_s5.index < window_end)]
+    if window.empty:
+        return None
+
+    for ts, bar in window.iterrows():
+        o, h, l = bar["open"], bar["high"], bar["low"]
+        buy_hit  = (not buy_dead)  and h >= buy_price
+        sell_hit = (not sell_dead) and l <= sell_price
+        if buy_hit and sell_hit:
+            if abs(o - buy_price) <= abs(o - sell_price):
+                return "BUY", buy_price, o_low, ts
+            return "SELL", sell_price, o_high, ts
+        if buy_hit:
+            return "BUY", buy_price, o_low, ts
+        if sell_hit:
+            return "SELL", sell_price, o_high, ts
+    return None
+
+
+def _find_fill(df_1m: pd.DataFrame, open_utc: datetime):
+    """Returns (direction, entry, initial_sl, fill_ts) or None if no fill / no data."""
+    ref_time = open_utc - timedelta(minutes=1)
+    ref = df_1m[df_1m.index == ref_time]
+    if ref.empty:
+        return None
+
+    o_high = float(ref["high"].iloc[0])
+    o_low  = float(ref["low"].iloc[0])
+    buy_price  = o_high + ORB_BUFFER_POINTS
+    sell_price = o_low  - ORB_BUFFER_POINTS
+
+    window_end = open_utc + timedelta(minutes=ORB_WINDOW_MINUTES)
+    window = df_1m[(df_1m.index >= open_utc) & (df_1m.index < window_end)]
+    if window.empty:
+        return None
+
+    for ts, bar in window.iterrows():
+        o, h, l = bar["open"], bar["high"], bar["low"]
+        buy_hit  = h >= buy_price
+        sell_hit = l <= sell_price
+        if buy_hit and sell_hit:
+            # Bar data can't tell us which was touched first — assume
+            # whichever stop sat closer to the bar's open was hit first.
+            if abs(o - buy_price) <= abs(o - sell_price):
+                return "BUY", buy_price, o_low, ts
+            return "SELL", sell_price, o_high, ts
+        if buy_hit:
+            return "BUY", buy_price, o_low, ts
+        if sell_hit:
+            return "SELL", sell_price, o_high, ts
+    return None
+
+
+def _simulate_exit(df_after: pd.DataFrame, direction: str, entry: float, sl: float, risk: float):
+    """Walk 1-min bars after fill: breakeven + checkpoint/pullback trail, no TP.
+    Returns (pnl_r, exit_reason, minutes_held)."""
+    current_sl      = sl
+    peak            = entry
+    checkpoints_hit = 0
+    be_set          = False
+
+    for i, (ts, bar) in enumerate(df_after.iterrows()):
+        h, l, c = bar["high"], bar["low"], bar["close"]
+
+        if direction == "BUY":
+            if l <= current_sl:
+                pts    = current_sl - entry
+                reason = "breakeven" if (be_set and abs(current_sl - entry) < 1e-9) else \
+                         ("checkpoint_stop" if checkpoints_hit > 0 else "stoploss")
+                return pts / risk, reason, i + 1
+        else:
+            if h >= current_sl:
+                pts    = entry - current_sl
+                reason = "breakeven" if (be_set and abs(current_sl - entry) < 1e-9) else \
+                         ("checkpoint_stop" if checkpoints_hit > 0 else "stoploss")
+                return pts / risk, reason, i + 1
+
+        peak = max(peak, h) if direction == "BUY" else min(peak, l)
+        real_r = ((peak - entry) if direction == "BUY" else (entry - peak)) / risk
+
+        if not be_set and real_r >= BREAKEVEN_PCT:
+            current_sl = entry
+            be_set = True
+
+        checkpoints_hit = max(checkpoints_hit, int(real_r / CHECKPOINT_PCT))
+
+        if checkpoints_hit > 0:
+            pullback_dist = PULLBACK_FRAC * CHECKPOINT_PCT * risk
+            gave_back = (peak - c) if direction == "BUY" else (c - peak)
+            if gave_back >= pullback_dist:
+                locked_r  = checkpoints_hit * CHECKPOINT_PCT
+                candidate = entry + locked_r * risk if direction == "BUY" else entry - locked_r * risk
+                better = (direction == "BUY" and candidate > current_sl) or \
+                         (direction == "SELL" and candidate < current_sl)
+                if better:
+                    current_sl = candidate
+
+    # Ran out of data before a stop-out — mark to the last known close.
+    if len(df_after) == 0:
+        return 0.0, "no_data", 0
+    c   = df_after.iloc[-1]["close"]
+    pts = (c - entry) if direction == "BUY" else (entry - c)
+    return pts / risk, "data_end", len(df_after)
+
+
+def _run_symbol(symbol: str, df_1m: pd.DataFrame, df_s5: pd.DataFrame | None = None) -> list[OrbTrade]:
+    is_index = symbol in ("NAS100", "US30")
+    fmt = (lambda v: f"{v:,.1f}") if is_index else (lambda v: f"{v:,.2f}")
+
+    start_day = df_1m.index.min().date()
+    end_day   = df_1m.index.max().date()
+
+    trades: list[OrbTrade] = []
+    d = start_day
+    while d <= end_day:
+        if d.weekday() < 5:
+            open_utc = _ny_open_utc(d)
+            if df_s5 is not None and not df_s5.empty:
+                fill = _find_fill_s5(df_1m, df_s5, open_utc)
+            else:
+                fill = _find_fill(df_1m, open_utc)
+            if fill is not None:
+                direction, entry, sl, fill_ts = fill
+                risk = abs(entry - sl)
+                if risk > 0:
+                    after = df_1m[df_1m.index > fill_ts]
+                    pnl_r, reason, minutes_held = _simulate_exit(after, direction, entry, sl, risk)
+                    exit_price = entry + pnl_r * risk if direction == "BUY" else entry - pnl_r * risk
+                    trades.append(OrbTrade(
+                        day=str(d), symbol=symbol, direction=direction, entry=entry, sl=sl,
+                        exit_price=exit_price, pnl_r=pnl_r, exit_reason=reason,
+                        minutes_held=minutes_held,
+                    ))
+        d += timedelta(days=1)
+
+    return trades
+
+
+def _report(trades: list[OrbTrade], initial: float, trading_days: int) -> None:
+    if not trades:
+        print("\nNo trades.")
+        return
+
+    total  = len(trades)
+    wins   = sum(1 for t in trades if t.pnl_r > 0.01)
+    be_    = sum(1 for t in trades if abs(t.pnl_r) <= 0.01)
+    losses = total - wins - be_
+    wr     = wins / total * 100
+
+    gross_win  = sum(t.pnl_r for t in trades if t.pnl_r > 0.01)
+    gross_loss = abs(sum(t.pnl_r for t in trades if t.pnl_r < -0.01))
+    pf         = gross_win / gross_loss if gross_loss > 0 else float("inf")
+    avg_win    = gross_win  / wins   if wins   > 0 else 0
+    avg_loss   = gross_loss / losses if losses > 0 else 0
+    net_r      = sum(t.pnl_r for t in trades)
+
+    # Balance simulation — flat ORB_RISK_PCT per trade, sequential by fill time.
+    ordered = sorted(trades, key=lambda t: t.day)
+    balance = initial
+    peak    = initial
+    max_dd  = 0.0
+    for t in ordered:
+        balance += balance * ORB_RISK_PCT * t.pnl_r
+        peak     = max(peak, balance)
+        dd       = (peak - balance) / peak
+        max_dd   = max(max_dd, dd)
+
+    sym_stats: dict[str, dict] = {}
+    for t in trades:
+        s = sym_stats.setdefault(t.symbol, {"trades": 0, "wins": 0, "net_r": 0.0})
+        s["trades"] += 1
+        s["wins"]   += 1 if t.pnl_r > 0.01 else 0
+        s["net_r"]  += t.pnl_r
+
+    reason_counts: dict[str, int] = {}
+    for t in trades:
+        reason_counts[t.exit_reason] = reason_counts.get(t.exit_reason, 0) + 1
+
+    fills_possible = trading_days * len(sym_stats)
+    fill_rate = total / fills_possible * 100 if fills_possible else 0
+
+    print(f"\n{'='*62}")
+    print("  ORB Backtest Results")
+    print(f"{'='*62}")
+    print(f"  Trading days : {trading_days}")
+    print(f"  Trades       : {total}  ({wins}W / {be_}BE / {losses}L)")
+    print(f"  Fill rate    : {fill_rate:.1f}%  ({total} filled of {fills_possible} possible brackets)")
+    print(f"  Win rate     : {wr:.1f}%")
+    print(f"  PF           : {pf:.2f}   AvgW: +{avg_win:.2f}R   AvgL: -{avg_loss:.2f}R")
+    print(f"  Net R        : {net_r:+.2f}R")
+    print(f"  Balance      : £{initial:.0f} -> £{balance:.0f}  ({(balance-initial)/initial*100:+.1f}%)")
+    print(f"  Max DD       : {max_dd*100:.1f}%")
+    print(f"\n  Exit reasons:")
+    for reason, cnt in sorted(reason_counts.items(), key=lambda x: -x[1]):
+        print(f"    {reason:16s}  {cnt:4d}  ({cnt/total*100:.0f}%)")
+    print(f"\n  Per-symbol:")
+    for sym, s in sorted(sym_stats.items()):
+        wr_s = s["wins"] / s["trades"] * 100
+        print(f"    {sym:10s}  {s['trades']:4d} trades  WR {wr_s:.0f}%  {s['net_r']:+.2f}R")
+    print(f"{'='*62}")
+
+
+def main() -> None:
+    import os
+
+    parser = argparse.ArgumentParser(description="ORB strategy backtest")
+    parser.add_argument("--days",  type=int, default=None)
+    parser.add_argument("--start", type=str, default=None)
+    parser.add_argument("--end",   type=str, default=None)
+    parser.add_argument("--s5", action="store_true",
+                        help="replay fills on 5-second candles (models placement latency + wrong-side guard)")
+    args = parser.parse_args()
+
+    api_key  = os.getenv("OANDA_API_KEY", "")
+    env_flag = "live" if os.getenv("OANDA_PRACTICE", "true").lower() == "false" else "practice"
+    if not api_key:
+        print("ERROR: OANDA_API_KEY not set in .env")
+        sys.exit(1)
+
+    end_dt = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    if args.end:
+        end_dt = datetime.strptime(args.end, "%Y-%m-%d").replace(tzinfo=UTC)
+    if args.start:
+        start_dt = datetime.strptime(args.start, "%Y-%m-%d").replace(tzinfo=UTC)
+    elif args.days:
+        start_dt = end_dt - timedelta(days=args.days)
+    else:
+        start_dt = end_dt - timedelta(days=30)
+
+    print(f"\nORB Backtest: {start_dt.date()} to {end_dt.date()}")
+    print("Symbols:", ", ".join(s["symbol"] for s in SYMBOLS))
+
+    print("\nFetching 1-min data...")
+    cache_dir = Path(__file__).parent / "data" / "cache" / "backtest_range"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    sym_data: dict[str, pd.DataFrame] = {}
+    for sym_cfg in SYMBOLS:
+        sym = sym_cfg["symbol"]
+        safe_sym = sym.replace("/", "")
+        cache_file = cache_dir / f"{safe_sym}_1min_{start_dt.date()}_{end_dt.date()}.parquet"
+        try:
+            if cache_file.exists():
+                df = pd.read_parquet(cache_file)
+                print(f"  {sym}: {len(df):,} bars (cached)")
+            else:
+                df = fetch_historical_range("1min", start_dt, end_dt, sym, api_key, env_flag)
+                df.to_parquet(cache_file)
+                print(f"  {sym}: {len(df):,} bars")
+            sym_data[sym] = df
+        except Exception as e:
+            print(f"  {sym}: FAILED — {e}")
+
+    if not sym_data:
+        print("No data. Check credentials.")
+        sys.exit(1)
+
+    s5_data: dict[str, pd.DataFrame] = {}
+    if args.s5:
+        print("\nFetching 5-second open-window data (one request per trading day)...")
+        for sym_cfg in SYMBOLS:
+            sym = sym_cfg["symbol"]
+            if sym not in sym_data:
+                continue
+            s5_data[sym] = _build_s5_data(sym, start_dt, end_dt, api_key, env_flag, cache_dir)
+
+    trading_days = sum(1 for d in pd.bdate_range(start_dt.date(), end_dt.date()))
+
+    all_trades: list[OrbTrade] = []
+    for sym, df in sym_data.items():
+        all_trades.extend(_run_symbol(sym, df, s5_data.get(sym)))
+
+    _report(all_trades, INITIAL_BALANCE, trading_days)
+
+
+if __name__ == "__main__":
+    main()
