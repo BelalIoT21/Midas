@@ -46,12 +46,36 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from data.oanda_candles import fetch_historical_range
 from mt4.scalp_trader import SYMBOLS, BREAKEVEN_PCT, CHECKPOINT_PCT, PULLBACK_FRAC
-from config import ORB_RISK_PCT, ORB_BUFFER_POINTS, ORB_WINDOW_MINUTES
+from config import (
+    ORB_RISK_PCT, ORB_BUFFER_POINTS, ORB_BUFFER_BY_SYMBOL, ORB_WINDOW_MINUTES,
+    ORB_SKIP_NFP, ORB_SKIP_DATES,
+)
 
 UTC   = timezone.utc
 NY_TZ = ZoneInfo("America/New_York")
 
 INITIAL_BALANCE = 500.0
+
+# Estimated round-trip spread cost per trade (price points), charged against
+# every fill. Based on OANDA's typical spreads widened for the 9:30 open —
+# stop entries cross the spread going in, stop exits cross it coming out.
+SPREAD_COST = {
+    "XAU/USD": 0.6,
+    "NAS100":  2.4,
+    "US30":    3.2,
+}
+
+
+def _buffer_for(symbol: str) -> float:
+    return ORB_BUFFER_BY_SYMBOL.get(symbol, ORB_BUFFER_POINTS)
+
+
+def _is_skip_day(d: date) -> bool:
+    """News-day filter — mirrors the live bot: NFP (first Friday of the
+    month, 8:30 ET release) plus any explicit ORB_SKIP_DATES."""
+    if ORB_SKIP_NFP and d.weekday() == 4 and d.day <= 7:
+        return True
+    return str(d) in ORB_SKIP_DATES
 
 
 @dataclass
@@ -141,7 +165,8 @@ def _build_s5_data(symbol: str, start_dt: datetime, end_dt: datetime,
     return df
 
 
-def _find_fill_s5(df_1m: pd.DataFrame, df_s5: pd.DataFrame, open_utc: datetime):
+def _find_fill_s5(df_1m: pd.DataFrame, df_s5: pd.DataFrame, open_utc: datetime,
+                  buffer: float = ORB_BUFFER_POINTS):
     """S5-resolution fill search modelling live placement latency + guard.
     Returns (direction, entry, initial_sl, fill_ts) or None."""
     ref = df_1m[df_1m.index == open_utc - timedelta(minutes=1)]
@@ -150,8 +175,8 @@ def _find_fill_s5(df_1m: pd.DataFrame, df_s5: pd.DataFrame, open_utc: datetime):
 
     o_high = float(ref["high"].iloc[0])
     o_low  = float(ref["low"].iloc[0])
-    buy_price  = o_high + ORB_BUFFER_POINTS
-    sell_price = o_low  - ORB_BUFFER_POINTS
+    buy_price  = o_high + buffer
+    sell_price = o_low  - buffer
 
     # Orders go live ~9:30:01; the S5 bar starting at 9:30:00 is treated as
     # pre-placement. Wrong-side guard: a level traded through before the
@@ -184,7 +209,8 @@ def _find_fill_s5(df_1m: pd.DataFrame, df_s5: pd.DataFrame, open_utc: datetime):
     return None
 
 
-def _find_fill(df_1m: pd.DataFrame, open_utc: datetime):
+def _find_fill(df_1m: pd.DataFrame, open_utc: datetime,
+               buffer: float = ORB_BUFFER_POINTS):
     """Returns (direction, entry, initial_sl, fill_ts) or None if no fill / no data."""
     ref_time = open_utc - timedelta(minutes=1)
     ref = df_1m[df_1m.index == ref_time]
@@ -193,8 +219,8 @@ def _find_fill(df_1m: pd.DataFrame, open_utc: datetime):
 
     o_high = float(ref["high"].iloc[0])
     o_low  = float(ref["low"].iloc[0])
-    buy_price  = o_high + ORB_BUFFER_POINTS
-    sell_price = o_low  - ORB_BUFFER_POINTS
+    buy_price  = o_high + buffer
+    sell_price = o_low  - buffer
 
     window_end = open_utc + timedelta(minutes=ORB_WINDOW_MINUTES)
     window = df_1m[(df_1m.index >= open_utc) & (df_1m.index < window_end)]
@@ -270,9 +296,13 @@ def _simulate_exit(df_after: pd.DataFrame, direction: str, entry: float, sl: flo
     return pts / risk, "data_end", len(df_after)
 
 
-def _run_symbol(symbol: str, df_1m: pd.DataFrame, df_s5: pd.DataFrame | None = None) -> list[OrbTrade]:
+def _run_symbol(symbol: str, df_1m: pd.DataFrame, df_s5: pd.DataFrame | None = None,
+                buffer: float | None = None, charge_spread: bool = True) -> list[OrbTrade]:
     is_index = symbol in ("NAS100", "US30")
     fmt = (lambda v: f"{v:,.1f}") if is_index else (lambda v: f"{v:,.2f}")
+
+    buf = _buffer_for(symbol) if buffer is None else buffer
+    spread_cost = SPREAD_COST.get(symbol, 0.0) if charge_spread else 0.0
 
     start_day = df_1m.index.min().date()
     end_day   = df_1m.index.max().date()
@@ -280,18 +310,19 @@ def _run_symbol(symbol: str, df_1m: pd.DataFrame, df_s5: pd.DataFrame | None = N
     trades: list[OrbTrade] = []
     d = start_day
     while d <= end_day:
-        if d.weekday() < 5:
+        if d.weekday() < 5 and not _is_skip_day(d):
             open_utc = _ny_open_utc(d)
             if df_s5 is not None and not df_s5.empty:
-                fill = _find_fill_s5(df_1m, df_s5, open_utc)
+                fill = _find_fill_s5(df_1m, df_s5, open_utc, buf)
             else:
-                fill = _find_fill(df_1m, open_utc)
+                fill = _find_fill(df_1m, open_utc, buf)
             if fill is not None:
                 direction, entry, sl, fill_ts = fill
                 risk = abs(entry - sl)
                 if risk > 0:
                     after = df_1m[df_1m.index > fill_ts]
                     pnl_r, reason, minutes_held = _simulate_exit(after, direction, entry, sl, risk)
+                    pnl_r -= spread_cost / risk   # round-trip spread, in R
                     exit_price = entry + pnl_r * risk if direction == "BUY" else entry - pnl_r * risk
                     trades.append(OrbTrade(
                         day=str(d), symbol=symbol, direction=direction, entry=entry, sl=sl,
@@ -367,6 +398,29 @@ def _report(trades: list[OrbTrade], initial: float, trading_days: int) -> None:
     print(f"{'='*62}")
 
 
+def _print_breakdown(trades: list[OrbTrade]) -> None:
+    """Per-symbol × weekday performance — spots symbols carried by one day."""
+    weekdays = ["Mon", "Tue", "Wed", "Thu", "Fri"]
+    print(f"\n{'='*62}")
+    print("  Weekday breakdown (net R / trades / WR)")
+    print(f"{'='*62}")
+    symbols = sorted({t.symbol for t in trades})
+    print(f"  {'':10s}" + "".join(f"{w:>16s}" for w in weekdays))
+    for sym in symbols:
+        cells = []
+        for wd in range(5):
+            sub = [t for t in trades if t.symbol == sym
+                   and date.fromisoformat(t.day).weekday() == wd]
+            if not sub:
+                cells.append(f"{'—':>16s}")
+                continue
+            net  = sum(t.pnl_r for t in sub)
+            wins = sum(1 for t in sub if t.pnl_r > 0.01)
+            cells.append(f"{net:+7.1f}R {len(sub):3d} {wins/len(sub)*100:3.0f}%")
+        print(f"  {sym:10s}" + "".join(cells))
+    print(f"{'='*62}")
+
+
 def main() -> None:
     import os
 
@@ -376,6 +430,10 @@ def main() -> None:
     parser.add_argument("--end",   type=str, default=None)
     parser.add_argument("--s5", action="store_true",
                         help="replay fills on 5-second candles (models placement latency + wrong-side guard)")
+    parser.add_argument("--raw", action="store_true",
+                        help="skip the per-trade spread charge (optimistic mid-price fills)")
+    parser.add_argument("--breakdown", action="store_true",
+                        help="print per-symbol weekday breakdown")
     args = parser.parse_args()
 
     api_key  = os.getenv("OANDA_API_KEY", "")
@@ -430,13 +488,22 @@ def main() -> None:
                 continue
             s5_data[sym] = _build_s5_data(sym, start_dt, end_dt, api_key, env_flag, cache_dir)
 
-    trading_days = sum(1 for d in pd.bdate_range(start_dt.date(), end_dt.date()))
+    trading_days = sum(
+        1 for d in pd.bdate_range(start_dt.date(), end_dt.date())
+        if not _is_skip_day(d.date())
+    )
+
+    buffers = {s["symbol"]: _buffer_for(s["symbol"]) for s in SYMBOLS}
+    print(f"\nBuffers: {buffers}  |  spread charge: {'OFF' if args.raw else SPREAD_COST}"
+          f"  |  NFP filter: {'ON' if ORB_SKIP_NFP else 'off'}")
 
     all_trades: list[OrbTrade] = []
     for sym, df in sym_data.items():
-        all_trades.extend(_run_symbol(sym, df, s5_data.get(sym)))
+        all_trades.extend(_run_symbol(sym, df, s5_data.get(sym), charge_spread=not args.raw))
 
     _report(all_trades, INITIAL_BALANCE, trading_days)
+    if args.breakdown:
+        _print_breakdown(all_trades)
 
 
 if __name__ == "__main__":
