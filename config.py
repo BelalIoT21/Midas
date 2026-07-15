@@ -65,7 +65,24 @@ RISK_PCT_BY_SYMBOL = {
 # level the open already traded through), so live results will trail the
 # backtest slightly on fast-gap days.
 ORB_RISK_PCT        = float(os.getenv("ORB_RISK_PCT",        "0.03"))  # 3% per trade, all symbols
-ORB_BUFFER_POINTS   = float(os.getenv("ORB_BUFFER_POINTS",   "3.0"))   # stop offset from the opening candle's wick
+ORB_BUFFER_POINTS   = float(os.getenv("ORB_BUFFER_POINTS",   "3.0"))   # fallback stop offset for symbols not in the map below
+# Flat points meant wildly different things per market: 3.0pts on US30
+# (~44,000) is a rounding error, on XAU (~2,400, 2-3pt opening candles) it's
+# most of the range. Per-symbol offsets, each sized to sit outside that
+# symbol's typical open spread (validated 2026-07-15 on the S5 backtest with
+# per-trade spread cost charged — see backtest_orb.py SPREAD_COST).
+ORB_BUFFER_BY_SYMBOL = {
+    "XAU/USD": float(os.getenv("ORB_BUFFER_XAU",  "0.8")),
+    "NAS100":  float(os.getenv("ORB_BUFFER_NAS",  "3.0")),
+    "US30":    float(os.getenv("ORB_BUFFER_US30", "4.0")),
+}
 ORB_WINDOW_MINUTES  = int(os.getenv("ORB_WINDOW_MINUTES",    "15"))   # cancel unfilled stop orders after this long
 ORB_MAX_SPREAD_FRAC = float(os.getenv("ORB_MAX_SPREAD_FRAC", "0.25"))  # skip symbol if spread > this fraction of bracket width at the open
 ORB_DAILY_MAX_LOSS_R = float(os.getenv("ORB_DAILY_MAX_LOSS_R", "2.0")) # cancel unfilled brackets once today's realised loss hits this many R
+# Measured 2026-07-15 (S5 fills, spread charged): NFP-day opens were net
+# POSITIVE (+13.4R over 20 trades, 65% WR, PF 2.67) — the 8:30 gap resolves
+# into a cleaner directional drive by 9:30. Filter therefore defaults OFF;
+# flip it on (or add ORB_SKIP_DATES) around specific events if wanted.
+ORB_SKIP_NFP        = os.getenv("ORB_SKIP_NFP", "false").lower() == "true"
+# Extra no-trade dates (comma-separated YYYY-MM-DD), e.g. CPI mornings:
+ORB_SKIP_DATES      = {d.strip() for d in os.getenv("ORB_SKIP_DATES", "").split(",") if d.strip()}

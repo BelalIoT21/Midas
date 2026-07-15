@@ -33,8 +33,9 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 
 from config import (
-    DATA_DIR, ORB_RISK_PCT, ORB_BUFFER_POINTS, ORB_WINDOW_MINUTES,
-    ORB_MAX_SPREAD_FRAC, ORB_DAILY_MAX_LOSS_R,
+    DATA_DIR, ORB_RISK_PCT, ORB_BUFFER_POINTS, ORB_BUFFER_BY_SYMBOL,
+    ORB_WINDOW_MINUTES, ORB_MAX_SPREAD_FRAC, ORB_DAILY_MAX_LOSS_R,
+    ORB_SKIP_NFP, ORB_SKIP_DATES,
 )
 
 logger = logging.getLogger(__name__)
@@ -425,6 +426,18 @@ def _main_loop(
                 stop_event.wait(30)
                 continue
 
+            # News-day filter — NFP mornings (first Friday, 8:30 ET release)
+            # and any explicit ORB_SKIP_DATES gap through both levels too
+            # often to be worth bracketing.
+            is_nfp = ORB_SKIP_NFP and ny_now.weekday() == 4 and ny_now.day <= 7
+            if (is_nfp or today in ORB_SKIP_DATES) and last_traded_date != today:
+                last_traded_date = today
+                _set_last_traded_date(chat_id, today)
+                why = "NFP day" if is_nfp else "skip-listed date"
+                logger.info(f"[orb] {today} — {why}, no brackets today")
+                notify_fn(f"ORB — {today} is a {why}, sitting out today's open.")
+                continue
+
             # Orphan recovery — resume trailing on any live trade on our
             # watched instruments that this process isn't already monitoring
             # (e.g. a crash/restart mid-day after a stop order filled).
@@ -569,8 +582,9 @@ def _main_loop(
                 o_low  = float(match["low"].iloc[0])
                 logger.info(f"[orb] {symbol} — opening range {o_low}-{o_high}, balance={balance}")
 
-                buy_price  = o_high + ORB_BUFFER_POINTS
-                sell_price = o_low  - ORB_BUFFER_POINTS
+                buffer     = ORB_BUFFER_BY_SYMBOL.get(symbol, ORB_BUFFER_POINTS)
+                buy_price  = o_high + buffer
+                sell_price = o_low  - buffer
                 buy_risk   = buy_price - o_low     # SL on fill = opposite side of the range
                 sell_risk  = o_high - sell_price
 
