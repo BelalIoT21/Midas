@@ -46,9 +46,16 @@ NY_TZ = ZoneInfo("America/New_York")
 # ── Strategy constants ─────────────────────────────────────────────────────────
 POLL_SECS          = 1      # scan / trail interval in seconds
 CHECKPOINT_PCT     = 0.15   # lock SL to the last-passed N×risk checkpoint on a reversal candle
-BREAKEVEN_PCT      = 0.08   # move SL to entry (zero risk) as soon as real R reaches this —
-                             # faster than waiting for a full 0.15R checkpoint, cuts losers
-                             # that spike into profit and reverse before completing checkpoint 1
+BREAKEVEN_PCT      = 0.25   # move SL to entry (zero risk) once real R reaches this. Raised from
+                             # 0.08 (2026-07-22) — a stop-entry fill already confirms breakout
+                             # momentum, so a tiny post-fill tick shouldn't be treated as a
+                             # reversal signal. At 0.08 (below CHECKPOINT_PCT), breakeven fired
+                             # before the trade ever reached its first checkpoint, so ordinary
+                             # post-open noise scratched most winners flat within seconds
+                             # (2026-07-21: several trades held 0.0-0.3m). Set above
+                             # CHECKPOINT_PCT so a trade clears checkpoint 1 first — the
+                             # checkpoint trail's own pullback-from-peak requirement becomes
+                             # the real safety net instead of an instant SL-to-entry snap.
 PULLBACK_FRAC      = 0.30   # trail trigger: lock the last-passed checkpoint once price gives
                              # back this fraction of one checkpoint's distance from peak —
                              # reacts every poll (~1s) instead of waiting up to 60s for a
