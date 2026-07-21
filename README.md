@@ -15,7 +15,9 @@ stop-loss and no take-profit.
 3. Whichever side triggers first **cancels the other** — at most one trade per symbol per day
 4. Initial SL = **the opposite side of the opening range** (classic ORB stop placement)
 5. **No take-profit** — exits are checkpoint-trail only:
-   - Move SL to **breakeven at 8%** of initial risk gained (fast free trade)
+   - Move SL to **breakeven at 25%** of initial risk gained — deliberately set above the first
+     checkpoint (15%) so a trade clears checkpoint 1 before the safety net can trigger, instead
+     of snapping to flat on the first post-fill tick and giving winners no room to develop
    - Beyond that, SL locks to the last-passed **0.15R checkpoint**, moved only once price
      gives back part of a checkpoint's distance from peak — gives winners room through
      normal pullbacks instead of trailing every tick
@@ -120,7 +122,7 @@ fails at market open after retries, the bot sends a one-time alert instead of re
 | `ORB_BUFFER_POINTS` | 1.0 | Stop offset from the opening candle's wick |
 | `ORB_RISK_PCT` | 0.03 | 3% risk per trade, flat across all 3 symbols |
 | `ORB_WINDOW_MINUTES` | 15 | Cancel unfilled brackets after this long |
-| `BREAKEVEN_PCT` | 0.08 | Move SL to entry after 8% of risk gained |
+| `BREAKEVEN_PCT` | 0.25 | Move SL to entry after 25% of risk gained (above CHECKPOINT_PCT, so checkpoint 1 gets a chance first) |
 | `CHECKPOINT_PCT` | 0.15 | Lock SL to the last-passed 0.15R checkpoint |
 | `PULLBACK_FRAC` | 0.30 | Trail trigger: giveback fraction of one checkpoint from peak |
 
