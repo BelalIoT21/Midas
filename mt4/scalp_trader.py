@@ -857,6 +857,8 @@ def _monitor_trade(
     peak            = entry
     fetch_fails     = 0
     start_time      = time.time()
+    unrl            = 0.0   # last known real unrealized P&L — fallback when OANDA's
+                             # per-trade lookup lags right after close (see below)
 
     # A stop hit closes the position by crossing the spread, so any SL we
     # place to "lock in" profit or breakeven must sit one spread further out
@@ -876,7 +878,9 @@ def _monitor_trade(
         if trades is None:
             fetch_fails += 1
             if fetch_fails >= 20:     # 5 minutes of failures
-                pnl = get_trade_pnl(trade_id, acct_id, api_key, env_flag) or 0.0
+                pnl = get_trade_pnl(trade_id, acct_id, api_key, env_flag)
+                if pnl is None:
+                    pnl = unrl
                 _log_close(log_id, pnl, "oanda_timeout")
                 notify_fn(f"OANDA unreachable — check {symbol} trade manually.")
                 return pnl, "oanda_timeout"
@@ -889,7 +893,9 @@ def _monitor_trade(
             unrl = trades[0].get("unrealized_pl", 0.0)
             if unrl <= -emergency_threshold:
                 close_trade(trade_id, acct_id, api_key, env_flag)
-                pnl = get_trade_pnl(trade_id, acct_id, api_key, env_flag) or unrl
+                pnl = get_trade_pnl(trade_id, acct_id, api_key, env_flag)
+                if pnl is None:
+                    pnl = unrl
                 _log_close(log_id, pnl, "emergency_stop")
                 notify_fn(
                     f"Emergency Stop — {symbol}\n"
@@ -899,17 +905,26 @@ def _monitor_trade(
 
         # Trade closed by OANDA (SL hit)
         if len(trades) == 0:
-            pnl    = get_trade_pnl(trade_id, acct_id, api_key, env_flag) or 0.0
+            pnl = get_trade_pnl(trade_id, acct_id, api_key, env_flag)
+            estimated = pnl is None
+            if estimated:
+                # OANDA's per-trade lookup didn't come back even after
+                # retries — fall back to the last polled real unrealized P&L
+                # (at most ~1 poll cycle stale) instead of assuming zero.
+                # Defaulting to 0.0 here previously reported real stop-loss
+                # losses as a risk-free "BE £+0.00" close (2026-07-21).
+                pnl = unrl
             won    = pnl > 0
             held   = (time.time() - start_time) / 60
             reason = "profit" if won else ("breakeven" if abs(pnl) < 0.10 else "stoploss")
             icon   = "WIN" if won else ("BE" if abs(pnl) < 0.10 else "LOSS")
-            _log_close(log_id, pnl, reason)
+            _log_close(log_id, pnl, reason + ("_est" if estimated else ""))
             close_price = get_trade_close_price(trade_id, acct_id, api_key, env_flag)
             exit_label  = f"closed @ {fmt(close_price)}" if close_price is not None else f"SL hit @ {fmt(current_sl)}"
+            est_tag = "  (estimated — OANDA lagged on final P&L)" if estimated else ""
             notify_fn(
                 f"{icon} — {symbol}\n"
-                f"P&L: £{pnl:+.2f}  |  Held: {held:.1f}m\n"
+                f"P&L: £{pnl:+.2f}{est_tag}  |  Held: {held:.1f}m\n"
                 f"{direction} @ {fmt(entry)}  →  {exit_label}"
             )
             return pnl, reason
@@ -968,7 +983,9 @@ def _monitor_trade(
 
     # Manual stop
     close_trade(trade_id, acct_id, api_key, env_flag)
-    pnl = get_trade_pnl(trade_id, acct_id, api_key, env_flag) or 0.0
+    pnl = get_trade_pnl(trade_id, acct_id, api_key, env_flag)
+    if pnl is None:
+        pnl = unrl
     _log_close(log_id, pnl, "manual")
     notify_fn(f"{symbol} closed manually.  P&L: £{pnl:+.2f}")
     return pnl, "manual"
