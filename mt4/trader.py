@@ -720,29 +720,37 @@ def get_trade_pnl(
     account_id: str,
     api_key: str,
     env_flag: str = "",
+    retries: int = 4,
 ) -> float | None:
-    """Return unrealized P&L for a single trade, or None on error."""
+    """Return unrealized P&L for a single trade, or None on error.
+    Retries with a short backoff — OANDA can take a moment after a trade
+    closes before it's queryable by ID (read-after-write lag), and a caller
+    treating a single failed lookup as "P&L unknown" risks reporting a real
+    loss as zero instead."""
     if env_flag == "live":
         base = "https://api-fxtrade.oanda.com"
     elif env_flag == "practice":
         base = "https://api-fxpractice.oanda.com"
     else:
         base = _BASE_URL
-    try:
-        resp = requests.get(
-            f"{base}/v3/accounts/{account_id}/trades/{trade_id}",
-            headers={"Authorization": f"Bearer {api_key}"},
-            timeout=10,
-        )
-        if resp.ok:
-            trade = resp.json().get("trade", {})
-            state = trade.get("state", "")
-            if state == "CLOSED":
-                return float(trade.get("realizedPL") or 0)
-            return float(trade.get("unrealizedPL") or 0)
-        return None
-    except Exception:
-        return None
+    for attempt in range(retries):
+        try:
+            resp = requests.get(
+                f"{base}/v3/accounts/{account_id}/trades/{trade_id}",
+                headers={"Authorization": f"Bearer {api_key}"},
+                timeout=10,
+            )
+            if resp.ok:
+                trade = resp.json().get("trade", {})
+                state = trade.get("state", "")
+                if state == "CLOSED":
+                    return float(trade.get("realizedPL") or 0)
+                return float(trade.get("unrealizedPL") or 0)
+        except Exception:
+            pass
+        if attempt < retries - 1:
+            time.sleep(0.5 * (attempt + 1))
+    return None
 
 
 def get_trade_close_price(
@@ -750,12 +758,15 @@ def get_trade_close_price(
     account_id: str,
     api_key: str,
     env_flag: str = "",
+    retries: int = 4,
 ) -> float | None:
     """
     Return the actual average close price for a closed trade, or None on
     error/still-open. A triggered stop-loss becomes a market order once hit —
     it can fill at a worse price than the nominal SL level (slippage), so the
     SL price the bot set is not necessarily what the trade actually closed at.
+    Retries with a short backoff for the same read-after-write lag as
+    get_trade_pnl above.
     """
     if env_flag == "live":
         base = "https://api-fxtrade.oanda.com"
@@ -763,19 +774,24 @@ def get_trade_close_price(
         base = "https://api-fxpractice.oanda.com"
     else:
         base = _BASE_URL
-    try:
-        resp = requests.get(
-            f"{base}/v3/accounts/{account_id}/trades/{trade_id}",
-            headers={"Authorization": f"Bearer {api_key}"},
-            timeout=10,
-        )
-        if resp.ok:
-            trade = resp.json().get("trade", {})
-            if trade.get("state") == "CLOSED" and trade.get("averageClosePrice"):
-                return float(trade["averageClosePrice"])
-        return None
-    except Exception:
-        return None
+    for attempt in range(retries):
+        try:
+            resp = requests.get(
+                f"{base}/v3/accounts/{account_id}/trades/{trade_id}",
+                headers={"Authorization": f"Bearer {api_key}"},
+                timeout=10,
+            )
+            if resp.ok:
+                trade = resp.json().get("trade", {})
+                if trade.get("state") == "CLOSED" and trade.get("averageClosePrice"):
+                    return float(trade["averageClosePrice"])
+                if trade.get("state") == "CLOSED":
+                    return None   # genuinely closed with no close price on record
+        except Exception:
+            pass
+        if attempt < retries - 1:
+            time.sleep(0.5 * (attempt + 1))
+    return None
 
 
 def partial_close_trade(
