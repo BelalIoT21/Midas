@@ -11,9 +11,12 @@ Simulates the exact live strategy in mt4/scalp_trader.py:
   - initial SL = opposite side of the reference range
   - unfilled brackets expire after ORB_WINDOW_MINUTES
   - no TP; breakeven at BREAKEVEN_PCT, then checkpoint trail at
-    CHECKPOINT_PCT, locked in once price gives back PULLBACK_FRAC of one
-    checkpoint's distance from peak (approximated at 1-min bar resolution —
-    OANDA history is bar data, the live bot polls mid-price every ~1s)
+    CHECKPOINT_PCT, locked in once price gives back a fraction of one
+    checkpoint's distance from peak (that fraction widens with checkpoints
+    hit — see _pullback_frac_for — so a trade that keeps running gets more
+    room instead of being clipped at the same tiny giveback every time;
+    approximated at 1-min bar resolution — OANDA history is bar data, the
+    live bot polls mid-price every ~1s)
 
 Usage:
   python backtest_orb.py --days 30
@@ -45,7 +48,7 @@ load_dotenv()
 sys.path.insert(0, str(Path(__file__).parent))
 
 from data.oanda_candles import fetch_historical_range
-from mt4.scalp_trader import SYMBOLS, BREAKEVEN_PCT, CHECKPOINT_PCT, PULLBACK_FRAC
+from mt4.scalp_trader import SYMBOLS, BREAKEVEN_PCT, CHECKPOINT_PCT, _pullback_frac_for
 from config import (
     ORB_RISK_PCT, ORB_BUFFER_POINTS, ORB_BUFFER_BY_SYMBOL, ORB_WINDOW_MINUTES,
     ORB_SKIP_NFP, ORB_SKIP_DATES,
@@ -278,7 +281,7 @@ def _simulate_exit(df_after: pd.DataFrame, direction: str, entry: float, sl: flo
         checkpoints_hit = max(checkpoints_hit, int(real_r / CHECKPOINT_PCT))
 
         if checkpoints_hit > 0:
-            pullback_dist = PULLBACK_FRAC * CHECKPOINT_PCT * risk
+            pullback_dist = _pullback_frac_for(checkpoints_hit) * CHECKPOINT_PCT * risk
             gave_back = (peak - c) if direction == "BUY" else (c - peak)
             if gave_back >= pullback_dist:
                 locked_r  = checkpoints_hit * CHECKPOINT_PCT

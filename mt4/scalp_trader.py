@@ -17,9 +17,11 @@ Strategy:
   • Initial SL on fill = the opposite side of the opening range (classic ORB
     stop placement) — whichever side triggers first cancels the other
   • Risk: flat ORB_RISK_PCT of balance per trade, same across all 3 symbols
-  • No TP — same checkpoint-trail exit as before: SL locks to the last-passed
-    0.15R checkpoint, but only moves on a reversal candle / pullback, so
-    winners get room instead of being trailed out on every tick
+  • No TP — checkpoint-trail exit: SL locks to the last-passed 0.15R
+    checkpoint once price gives back a fraction of one checkpoint's distance
+    from peak. That giveback fraction widens with checkpoints hit (see
+    _pullback_frac_for), so winners past the first checkpoint get more room
+    instead of every trade being clipped at the same tiny pullback
   • Any stop order still unfilled after ORB_WINDOW_MINUTES is cancelled —
     at most 3 trades a day, no re-entries, nothing outside the open window
 """
@@ -56,10 +58,20 @@ BREAKEVEN_PCT      = 0.25   # move SL to entry (zero risk) once real R reaches t
                              # CHECKPOINT_PCT so a trade clears checkpoint 1 first — the
                              # checkpoint trail's own pullback-from-peak requirement becomes
                              # the real safety net instead of an instant SL-to-entry snap.
-PULLBACK_FRAC      = 0.30   # trail trigger: lock the last-passed checkpoint once price gives
-                             # back this fraction of one checkpoint's distance from peak —
-                             # reacts every poll (~1s) instead of waiting up to 60s for a
-                             # full 1-min reversal candle to close
+                             # Backtested 2026-07-26 against 0.05-0.30 (--s5, 2025-07-06 to
+                             # 2026-07-06): 0.08/0.05 both land ~263-266R; anything >=
+                             # CHECKPOINT_PCT (0.15-0.30, all identical) clears +266.81R, WR
+                             # 57.5%, and cuts scratch-at-breakeven exits from 21 to 13 — this
+                             # is the actual mechanism at work, not a specific magic number.
+PULLBACK_FRAC      = 0.30   # trail trigger at checkpoint 1: lock the last-passed checkpoint
+                             # once price gives back this fraction of one checkpoint's distance
+                             # from peak — reacts every poll (~1s) instead of waiting up to 60s
+                             # for a full 1-min reversal candle to close
+PULLBACK_FRAC_STEPS = {2: 0.60, 3: 1.00}   # from checkpoint 2 onward, loosen the giveback
+                             # tolerance instead of holding it at PULLBACK_FRAC forever — a
+                             # trade that's proven itself past the first checkpoint gets more
+                             # room, instead of every winner being clipped at the same ~0.045R
+                             # blip (measured live: every win closed at 0.15-0.30R, <1min held)
 NY_OPEN_HOUR       = 9
 NY_OPEN_MINUTE     = 30
 CANDLE_SETTLE_SECS = 1       # first attempt to read the 9:29 candle this long after the bell
@@ -828,6 +840,15 @@ def _spawn_monitor(
 
 # ── Trade monitor ──────────────────────────────────────────────────────────────
 
+def _pullback_frac_for(checkpoints_hit: int) -> float:
+    """Giveback tolerance for the checkpoint trail, as a fraction of one
+    checkpoint's distance. Shared by live trading and the backtest so the two
+    can never drift apart."""
+    if checkpoints_hit >= 3:
+        return PULLBACK_FRAC_STEPS[3]
+    return PULLBACK_FRAC_STEPS.get(checkpoints_hit, PULLBACK_FRAC)
+
+
 def _monitor_trade(
     stop_event:  threading.Event,
     chat_id:     str,
@@ -964,10 +985,10 @@ def _monitor_trade(
                 notify_fn(f"Breakeven — {symbol}  SL locked @ {fmt(be_target)}  (risk-free)")
 
         # Trail trigger: once at least one checkpoint has passed, lock it in
-        # as soon as price gives back PULLBACK_FRAC of one checkpoint's
-        # distance from peak.
+        # as soon as price gives back the checkpoint-scaled fraction of one
+        # checkpoint's distance from peak.
         if checkpoints_hit > 0:
-            pullback_dist = PULLBACK_FRAC * CHECKPOINT_PCT * initial_risk
+            pullback_dist = _pullback_frac_for(checkpoints_hit) * CHECKPOINT_PCT * initial_risk
             gave_back = (peak - current) if direction == "BUY" else (current - peak)
             if gave_back >= pullback_dist:
                 locked_r  = checkpoints_hit * CHECKPOINT_PCT
