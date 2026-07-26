@@ -19,8 +19,10 @@ stop-loss and no take-profit.
      checkpoint (15%) so a trade clears checkpoint 1 before the safety net can trigger, instead
      of snapping to flat on the first post-fill tick and giving winners no room to develop
    - Beyond that, SL locks to the last-passed **0.15R checkpoint**, moved only once price
-     gives back part of a checkpoint's distance from peak — gives winners room through
-     normal pullbacks instead of trailing every tick
+     gives back part of a checkpoint's distance from peak. That giveback fraction widens the
+     further a trade has run (0.30 at checkpoint 1, 0.60 at checkpoint 2, 1.00 from checkpoint 3
+     on) so proven trends get real room instead of every winner being clipped at the same
+     tiny pullback
    - Breakeven/checkpoint SL levels include a live spread buffer so hitting them actually
      realizes the profit they claim instead of losing it to the round-trip spread
 6. Any bracket still unfilled after 15 minutes is cancelled (also backed by a GTD expiry on
@@ -124,7 +126,8 @@ fails at market open after retries, the bot sends a one-time alert instead of re
 | `ORB_WINDOW_MINUTES` | 15 | Cancel unfilled brackets after this long |
 | `BREAKEVEN_PCT` | 0.25 | Move SL to entry after 25% of risk gained (above CHECKPOINT_PCT, so checkpoint 1 gets a chance first) |
 | `CHECKPOINT_PCT` | 0.15 | Lock SL to the last-passed 0.15R checkpoint |
-| `PULLBACK_FRAC` | 0.30 | Trail trigger: giveback fraction of one checkpoint from peak |
+| `PULLBACK_FRAC` | 0.30 | Trail trigger at checkpoint 1: giveback fraction of one checkpoint from peak |
+| `PULLBACK_FRAC_STEPS` | `{2: 0.60, 3: 1.00}` | Giveback fraction from checkpoint 2 onward — widens as a trade proves itself |
 
 ## Risk Warning
 
