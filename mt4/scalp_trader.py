@@ -37,7 +37,7 @@ from zoneinfo import ZoneInfo
 from config import (
     DATA_DIR, ORB_RISK_PCT, ORB_BUFFER_POINTS, ORB_BUFFER_BY_SYMBOL,
     ORB_WINDOW_MINUTES, ORB_MAX_SPREAD_FRAC, ORB_DAILY_MAX_LOSS_R,
-    ORB_SKIP_NFP, ORB_SKIP_DATES,
+    ORB_SKIP_NFP, ORB_SKIP_DATES, ORB_SKIP_ONE_SIDED_SPIKE,
 )
 
 logger = logging.getLogger(__name__)
@@ -648,8 +648,21 @@ def _main_loop(
                 # direction the first seconds happened to move (the 2026-07-14
                 # US30 loss). If the open already traded through a level, that
                 # breakout is spent; skip the side instead of chasing it.
-                buy_skipped  = mid is not None and mid >= buy_price
-                sell_skipped = mid is not None and mid <= sell_price
+                buy_through  = mid is not None and mid >= buy_price
+                sell_through = mid is not None and mid <= sell_price
+
+                # Exactly one side already through isn't just "that side's
+                # breakout is spent" — it means price covered the *entire*
+                # bracket width in the first few seconds after the bell, which
+                # is a spike/whipsaw signature, not a clean break. The
+                # surviving side isn't safer for having been the one left
+                # standing (2026-07-27 NAS100/US30: one side dead-on-arrival
+                # each, the other filled ~a minute later and snapped straight
+                # back through the whole range for a loss). Skip the whole
+                # symbol rather than take the other side on faith.
+                one_sided_spike = ORB_SKIP_ONE_SIDED_SPIKE and (buy_through != sell_through)
+                buy_skipped  = buy_through  or one_sided_spike
+                sell_skipped = sell_through or one_sided_spike
 
                 buy_id = sell_id = None
                 t0 = time.perf_counter()
@@ -674,29 +687,34 @@ def _main_loop(
                     f"[orb] {symbol} — buy_id={buy_id} sell_id={sell_id} "
                     f"buy_lot={buy_lot} sell_lot={sell_lot} mid={mid} spread={spread} "
                     f"buy_skipped={buy_skipped} sell_skipped={sell_skipped} "
+                    f"one_sided_spike={one_sided_spike} "
                     f"placement={place_ms:.0f}ms, {after_open:+.2f}s after the bell"
                 )
                 if not buy_id and not sell_id:
                     # A rejected/skipped pair must not look identical to a
                     # real bracket going live. Report the failure instead.
-                    if buy_skipped and sell_skipped:
+                    if buy_through and sell_through:
                         why = f"open gapped through BOTH levels (mid {fmt(mid)}) — no valid breakout left"
+                    elif one_sided_spike:
+                        why = f"one side already through at the open (mid {fmt(mid)}) — spike/whipsaw, skipping both sides"
                     else:
                         why = "both stop orders were rejected by OANDA"
                     logger.warning(f"[orb] {symbol} — no bracket placed: {why}")
                     return symbol, None, f"[warning] {symbol} — {why}, no bracket placed today."
 
-                def _tag(oid, was_skipped):
-                    if was_skipped:
+                def _tag(oid, was_through, was_skipped):
+                    if was_through:
                         return "  [SKIPPED — open already through this level]"
+                    if was_skipped:
+                        return "  [SKIPPED — other side already through, spike/whipsaw open]"
                     return "" if oid else "  [REJECTED]"
 
                 msg = (
                     f"ORB Bracket — {symbol}\n"
                     f"{'='*28}\n"
                     f"Opening range: {fmt(o_low)} - {fmt(o_high)}\n"
-                    f"BUY stop  @ {fmt(buy_price)}  (lot {buy_lot}){_tag(buy_id, buy_skipped)}\n"
-                    f"SELL stop @ {fmt(sell_price)}  (lot {sell_lot}){_tag(sell_id, sell_skipped)}\n"
+                    f"BUY stop  @ {fmt(buy_price)}  (lot {buy_lot}){_tag(buy_id, buy_through, buy_skipped)}\n"
+                    f"SELL stop @ {fmt(sell_price)}  (lot {sell_lot}){_tag(sell_id, sell_through, sell_skipped)}\n"
                     f"No TP — checkpoint trail  |  cancels in {ORB_WINDOW_MINUTES}m if unfilled"
                 )
                 entry = {"oanda": oanda_instr, "buy_id": buy_id, "sell_id": sell_id, "resolved": False}

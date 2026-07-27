@@ -51,7 +51,7 @@ from data.oanda_candles import fetch_historical_range
 from mt4.scalp_trader import SYMBOLS, BREAKEVEN_PCT, CHECKPOINT_PCT, _pullback_frac_for
 from config import (
     ORB_RISK_PCT, ORB_BUFFER_POINTS, ORB_BUFFER_BY_SYMBOL, ORB_WINDOW_MINUTES,
-    ORB_SKIP_NFP, ORB_SKIP_DATES,
+    ORB_SKIP_NFP, ORB_SKIP_DATES, ORB_SKIP_ONE_SIDED_SPIKE,
 )
 
 UTC   = timezone.utc
@@ -190,6 +190,12 @@ def _find_fill_s5(df_1m: pd.DataFrame, df_s5: pd.DataFrame, open_utc: datetime,
     pre = df_s5[(df_s5.index >= open_utc) & (df_s5.index < live_from)]
     buy_dead  = bool((pre["high"] >= buy_price).any()) if not pre.empty else False
     sell_dead = bool((pre["low"]  <= sell_price).any()) if not pre.empty else False
+    # Mirrors the live one-sided-spike guard: covering the whole bracket
+    # width in the pre-placement window is a whipsaw signature even when
+    # only one level was technically touched — skip both sides, not just
+    # the one that was hit.
+    if ORB_SKIP_ONE_SIDED_SPIKE and (buy_dead != sell_dead):
+        return None
     if buy_dead and sell_dead:
         return None
 
