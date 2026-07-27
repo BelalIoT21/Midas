@@ -7,9 +7,9 @@ stop-loss and no take-profit.
 
 **Opening Range Breakout (ORB)**
 
-1. Reference candle is the one immediately before the open (9:29:00-9:29:59 ET) — it closes exactly
-   at 9:30, so brackets go in right at the open instead of waiting a further minute for the 9:30
-   candle itself to close
+1. Reference candle is the one before the bell's own candle (9:28:00-9:28:59 ET, not 9:29:00-9:29:59)
+   — it closes a full 30s+ ahead of 9:30, so brackets are sized and resting at OANDA before the
+   open instead of being decided in a race against the opening burst
 2. Places a **buy-stop 1.0 point above** that candle's high and a **sell-stop 1.0 point below** its
    low, on XAU/USD + NAS100 + US30 simultaneously
 3. Whichever side triggers first **cancels the other** — at most one trade per symbol per day

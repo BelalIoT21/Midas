@@ -3,14 +3,20 @@ mt4/scalp_trader.py — Opening Range Breakout (ORB) Auto-Trader
 
 Strategy:
   • Trades once a day, only at the NYSE cash open (9:30 AM ET, DST-aware)
-  • Reference candle is the one immediately before the open (9:29:00-9:29:59
-    ET) — it closes exactly at the bell, so it cannot be read before 9:30:00.
-    To get the brackets in ~1s after the open instead of 5s+, everything slow
-    (balance, margin available, margin rates) is pre-staged at ~9:29, and the
-    only post-open work is reading the candle and firing the orders. Any side
-    the opening burst has already traded through by placement time is skipped
-    — a stop already behind the market fills instantly at market in a random
-    direction (the 2026-07-14 US30 loss):
+  • Reference candle is the one BEFORE the bell's own candle (9:28:00-9:28:59
+    ET, not 9:29:00-9:29:59) — it closes a full PLACE_LEAD_SECS+ ahead of
+    9:30:00, so the range is known, the trade is sized, and the stop orders
+    are resting at OANDA before the bell instead of being decided in a race
+    against the opening burst (2026-07-27: placing after the open meant the
+    wrong-side guard below was reading mid-price after the burst had already
+    run, which doesn't make the surviving side any safer). Everything slow
+    (balance, margin available, margin rates) is pre-staged at ~9:29 on top
+    of that. Any side the market has already traded through by placement
+    time is skipped — a stop already behind the market fills instantly at
+    market in a random direction (the 2026-07-14 US30 loss) — and if only
+    one side survives that check, both are skipped, since covering the
+    whole bracket width that fast is a spike/whipsaw signature, not a clean
+    breakout:
       - a buy-stop  ORB_BUFFER_POINTS above that candle's high
       - a sell-stop ORB_BUFFER_POINTS below that candle's low
     on XAU/USD, NAS100 and US30 simultaneously
@@ -74,10 +80,18 @@ PULLBACK_FRAC_STEPS = {2: 0.60, 3: 1.00}   # from checkpoint 2 onward, loosen th
                              # blip (measured live: every win closed at 0.15-0.30R, <1min held)
 NY_OPEN_HOUR       = 9
 NY_OPEN_MINUTE     = 30
-CANDLE_SETTLE_SECS = 1       # first attempt to read the 9:29 candle this long after the bell
+CANDLE_SETTLE_SECS = 1       # first attempt to read the reference candle this long after it closes
 PRESTAGE_SECS      = 75      # fetch balance/margin/margin-rates this long before the open
-REF_RETRY_SECS     = 20      # keep polling for the 9:29 candle this long before skipping the day
-SPREAD_WAIT_SECS   = 12      # give a blown-out open spread this long to normalise before skipping
+REF_RETRY_SECS     = 20      # keep polling for the reference candle this long before skipping the day
+SPREAD_WAIT_SECS   = 12      # give a blown-out spread this long to normalise before skipping
+PLACE_LEAD_SECS    = 30      # brackets must be resting with OANDA at least this long before the
+                             # bell (2026-07-27: placing after the open meant the wrong-side guard
+                             # was reading mid-price *after* the opening burst had already moved,
+                             # skipping the side that would've been fine and leaving the other to
+                             # get whipsawed. Reference candle moved back a minute so it closes a
+                             # full PLACE_LEAD_SECS+ before the open, giving real time to fetch it,
+                             # size the trade, and have the stops already resting when the bell
+                             # hits — instead of racing the open to decide)
 _EMERGENCY_FLOOR   = 200.0  # minimum emergency-stop threshold (£) — protects tiny accounts
 _EMERGENCY_R_MULT  = 3.0    # scale the threshold to N x the trade's own intended 1R risk,
                              # so it only catches genuine anomalies (SL failed to attach, a
@@ -495,16 +509,20 @@ def _main_loop(
                 logged_new_day = today
 
             open_utc        = _todays_ny_open_utc(now)
-            # Reference candle is the one immediately before the open (ET
-            # 9:29:00-9:29:59). It closes exactly at the bell, so brackets
-            # can't exist before 9:30:00 — instead, everything slow is
-            # pre-staged at ~9:29 (see below) and the hot path after the
-            # candle closes is fetch-candle → place-orders only, targeting
-            # ~9:30:01 instead of the old ~9:30:05+.
-            ref_candle_open = open_utc - timedelta(minutes=1)
-            prestage_at     = open_utc - timedelta(seconds=PRESTAGE_SECS)
-            candle_ready    = open_utc + timedelta(seconds=CANDLE_SETTLE_SECS)
-            window_deadline = open_utc + timedelta(minutes=ORB_WINDOW_MINUTES)
+            # Reference candle is the one BEFORE the bell's own candle (ET
+            # 9:28:00-9:28:59), not the 9:29:00-9:29:59 candle that closes
+            # exactly at the open. That one-minute shift means the range is
+            # known a full PLACE_LEAD_SECS+ ahead of 9:30:00, so brackets can
+            # be sized and resting at OANDA before the bell instead of being
+            # fetched/decided/placed in a race against the opening burst
+            # (everything slow — balance, margin, margin rates — is still
+            # pre-staged at ~9:29 on top of that, see below).
+            ref_candle_open  = open_utc - timedelta(minutes=2)
+            ref_candle_close = open_utc - timedelta(minutes=1)
+            prestage_at      = open_utc - timedelta(seconds=PRESTAGE_SECS)
+            candle_ready     = ref_candle_close + timedelta(seconds=CANDLE_SETTLE_SECS)
+            place_deadline   = open_utc - timedelta(seconds=PLACE_LEAD_SECS)
+            window_deadline  = open_utc + timedelta(minutes=ORB_WINDOW_MINUTES)
 
             if now > window_deadline:
                 # Started too late (or was stopped through the window) — no
@@ -525,8 +543,9 @@ def _main_loop(
             # These OANDA calls used to run after the open and pushed order
             # placement out to 9:30:05+ — long enough for the opening burst
             # to blow through a stop level before it existed. Take the
-            # snapshot at ~9:29 instead so the post-open hot path is
-            # fetch-candle → place-orders only.
+            # snapshot at ~9:29 instead so the pre-open hot path (once the
+            # reference candle closes at ~9:29:00) is fetch-candle →
+            # place-orders only.
             if staged_date != today:
                 balance = fetch_balance(acct_id, api_key, env_flag)
                 if not balance:
@@ -570,10 +589,13 @@ def _main_loop(
                 symbol, oanda_instr = sym_cfg["symbol"], sym_cfg["oanda"]
                 fmt = _fmt_for(symbol)
 
-                # The 9:29 candle can take a moment to show up in the feed
-                # right at the bell — poll for it briefly instead of giving
-                # up on the whole day after one early fetch.
-                retry_deadline = open_utc + timedelta(seconds=REF_RETRY_SECS)
+                # The reference candle can take a moment to show up in the
+                # feed after it closes — poll for it briefly instead of
+                # giving up on the whole day after one early fetch. Capped at
+                # place_deadline: retrying past that point defeats the reason
+                # the reference candle was moved back a minute in the first
+                # place (having the brackets resting before the bell).
+                retry_deadline = min(place_deadline, candle_ready + timedelta(seconds=REF_RETRY_SECS))
                 match = None
                 last_err: Optional[Exception] = None
                 while not stop_event.is_set():
@@ -592,10 +614,10 @@ def _main_loop(
 
                 if match is None:
                     logger.warning(
-                        f"[orb] {symbol} — 9:29 reference candle ({ref_candle_open}) not available "
-                        f"within {REF_RETRY_SECS}s of the open (last error: {last_err!r})"
+                        f"[orb] {symbol} — reference candle ({ref_candle_open}) not available "
+                        f"in time to place {PLACE_LEAD_SECS}s before the open (last error: {last_err!r})"
                     )
-                    return symbol, None, f"[warning] {symbol} — 9:29 reference candle not available, skipping today."
+                    return symbol, None, f"[warning] {symbol} — reference candle not available, skipping today."
 
                 o_high = float(match["high"].iloc[0])
                 o_low  = float(match["low"].iloc[0])
@@ -625,7 +647,7 @@ def _main_loop(
                 # fire on spread noise with no real breakout behind it. Give
                 # it a few seconds to normalise, then skip the symbol.
                 bracket_width   = buy_price - sell_price
-                spread_deadline = open_utc + timedelta(seconds=SPREAD_WAIT_SECS)
+                spread_deadline = min(place_deadline, datetime.now(UTC) + timedelta(seconds=SPREAD_WAIT_SECS))
                 mid = spread = None
                 while not stop_event.is_set():
                     spread = fetch_spread(acct_id, api_key, env_flag, oanda_instr)
@@ -639,7 +661,7 @@ def _main_loop(
                         )
                         return symbol, None, (
                             f"[warning] {symbol} — spread {spread:.1f} too wide vs bracket "
-                            f"width {bracket_width:.1f} at the open, skipping today."
+                            f"width {bracket_width:.1f} before the open, skipping today."
                         )
                     stop_event.wait(1)
 
@@ -679,16 +701,19 @@ def _main_loop(
                         instrument=oanda_instr, gtd_time=gtd_time,
                     )
                 place_ms   = (time.perf_counter() - t0) * 1000
-                after_open = (datetime.now(UTC) - open_utc).total_seconds()
+                before_open = (open_utc - datetime.now(UTC)).total_seconds()
 
-                # Latency audit — verify the ~1s placement target actually
-                # holds from the deployment host before trusting it with size.
+                # Latency audit — verify the PLACE_LEAD_SECS lead time
+                # actually holds from the deployment host before trusting it
+                # with size. Should read comfortably positive (placed before
+                # the bell); anything near/below 0 means the lead time got
+                # eaten by a slow candle fetch or a wide spread.
                 logger.info(
                     f"[orb] {symbol} — buy_id={buy_id} sell_id={sell_id} "
                     f"buy_lot={buy_lot} sell_lot={sell_lot} mid={mid} spread={spread} "
                     f"buy_skipped={buy_skipped} sell_skipped={sell_skipped} "
                     f"one_sided_spike={one_sided_spike} "
-                    f"placement={place_ms:.0f}ms, {after_open:+.2f}s after the bell"
+                    f"placement={place_ms:.0f}ms, {before_open:+.2f}s before the bell"
                 )
                 if not buy_id and not sell_id:
                     # A rejected/skipped pair must not look identical to a

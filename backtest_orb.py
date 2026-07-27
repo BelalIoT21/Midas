@@ -3,9 +3,11 @@ backtest_orb.py — Opening Range Breakout (ORB) strategy backtest
 
 Simulates the exact live strategy in mt4/scalp_trader.py:
   - one bracket/day at NYSE open (9:30 AM ET, DST-aware)
-  - reference candle = 9:29:00-9:29:59 ET (closes exactly at the open; the
-    live bot pre-stages account data at ~9:29 and fires the brackets ~1s
-    after the bell — matches mt4/scalp_trader.py)
+  - reference candle = 9:28:00-9:28:59 ET, not the 9:29:00-9:29:59 candle
+    that closes exactly at the open — it closes a full PLACE_LEAD_SECS+
+    ahead of 9:30:00 so the live bot can size the trade and have the
+    brackets resting at OANDA before the bell instead of racing the
+    opening burst to place them (matches mt4/scalp_trader.py)
   - buy-stop ORB_BUFFER_POINTS above its high, sell-stop ORB_BUFFER_POINTS
     below its low, on XAU/USD + NAS100 + US30
   - initial SL = opposite side of the reference range
@@ -25,10 +27,12 @@ Usage:
 
 --s5 replays the fill window on 5-second OANDA candles instead of 1-minute
 bars, modelling what the live bot actually does:
-  - orders are NOT live during the first ~5s after the bell (placement
-    happens ~9:30:01; the 9:30:00-05 S5 bar is treated as pre-placement)
+  - orders go live PLACE_LEAD_SECS before the bell (not after it); the S5
+    bars between the reference candle's close and that point are treated
+    as pre-placement
   - the wrong-side guard: any level traded through during that pre-placement
-    bar is skipped for the day, exactly like the live mid-price check
+    window is skipped for the day, exactly like the live mid-price check;
+    if only one side survived, both are skipped (one-sided spike guard)
 Exits still run on 1-min bars (trades last minutes-to-hours; the S5 detail
 only matters in the first seconds).
 """
@@ -48,7 +52,7 @@ load_dotenv()
 sys.path.insert(0, str(Path(__file__).parent))
 
 from data.oanda_candles import fetch_historical_range
-from mt4.scalp_trader import SYMBOLS, BREAKEVEN_PCT, CHECKPOINT_PCT, _pullback_frac_for
+from mt4.scalp_trader import SYMBOLS, BREAKEVEN_PCT, CHECKPOINT_PCT, PLACE_LEAD_SECS, _pullback_frac_for
 from config import (
     ORB_RISK_PCT, ORB_BUFFER_POINTS, ORB_BUFFER_BY_SYMBOL, ORB_WINDOW_MINUTES,
     ORB_SKIP_NFP, ORB_SKIP_DATES, ORB_SKIP_ONE_SIDED_SPIKE,
@@ -172,7 +176,11 @@ def _find_fill_s5(df_1m: pd.DataFrame, df_s5: pd.DataFrame, open_utc: datetime,
                   buffer: float = ORB_BUFFER_POINTS):
     """S5-resolution fill search modelling live placement latency + guard.
     Returns (direction, entry, initial_sl, fill_ts) or None."""
-    ref = df_1m[df_1m.index == open_utc - timedelta(minutes=1)]
+    # Reference candle moved back a minute (2026-07-27, mirrors the live
+    # bot): it closes a full PLACE_LEAD_SECS+ before the open instead of
+    # exactly at it, so the bracket is resting at OANDA before the bell
+    # instead of racing the opening burst to get placed.
+    ref = df_1m[df_1m.index == open_utc - timedelta(minutes=2)]
     if ref.empty:
         return None
 
@@ -181,13 +189,14 @@ def _find_fill_s5(df_1m: pd.DataFrame, df_s5: pd.DataFrame, open_utc: datetime,
     buy_price  = o_high + buffer
     sell_price = o_low  - buffer
 
-    # Orders go live ~9:30:01; the S5 bar starting at 9:30:00 is treated as
-    # pre-placement. Wrong-side guard: a level traded through before the
-    # orders existed is skipped for the day (live: the mid-price check).
-    live_from  = open_utc + timedelta(seconds=5)
+    # Orders are resting by open_utc - PLACE_LEAD_SECS; the S5 bars between
+    # the reference candle's close and that point are pre-placement. Wrong-
+    # side guard: a level traded through before the orders existed is
+    # skipped for the day (live: the mid-price check at placement time).
+    live_from  = open_utc - timedelta(seconds=PLACE_LEAD_SECS)
     window_end = open_utc + timedelta(minutes=ORB_WINDOW_MINUTES)
 
-    pre = df_s5[(df_s5.index >= open_utc) & (df_s5.index < live_from)]
+    pre = df_s5[(df_s5.index >= open_utc - timedelta(minutes=1)) & (df_s5.index < live_from)]
     buy_dead  = bool((pre["high"] >= buy_price).any()) if not pre.empty else False
     sell_dead = bool((pre["low"]  <= sell_price).any()) if not pre.empty else False
     # Mirrors the live one-sided-spike guard: covering the whole bracket
@@ -221,7 +230,9 @@ def _find_fill_s5(df_1m: pd.DataFrame, df_s5: pd.DataFrame, open_utc: datetime,
 def _find_fill(df_1m: pd.DataFrame, open_utc: datetime,
                buffer: float = ORB_BUFFER_POINTS):
     """Returns (direction, entry, initial_sl, fill_ts) or None if no fill / no data."""
-    ref_time = open_utc - timedelta(minutes=1)
+    # Mirrors the live bot's reference candle (2026-07-27): the one before
+    # the bell's own candle, not the one that closes exactly at the open.
+    ref_time = open_utc - timedelta(minutes=2)
     ref = df_1m[df_1m.index == ref_time]
     if ref.empty:
         return None
