@@ -10,10 +10,22 @@ Live API:     https://api-fxtrade.oanda.com
 import logging
 import time
 import requests
+from datetime import datetime, timezone
 
 from config import OANDA_API_KEY, OANDA_ACCOUNT_ID, OANDA_PRACTICE
 
 logger = logging.getLogger(__name__)
+
+
+def parse_oanda_time(ts: str) -> datetime:
+    """OANDA timestamps carry nanosecond precision (9 fractional digits),
+    which datetime.fromisoformat can't parse directly — truncate to
+    microseconds (6 digits) first."""
+    if "." in ts:
+        head, frac = ts.split(".", 1)
+        frac = frac.rstrip("Z")[:6]
+        ts = f"{head}.{frac}Z"
+    return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(timezone.utc)
 
 # OANDA briefly returns errors around its daily account rollover (~5pm New
 # York time) even with a valid, non-expiring token — seen as 401s, but also
@@ -489,6 +501,7 @@ def fetch_all_open_trades(
                 "units":         int(float(t.get("currentUnits") or 0)),
                 "price":         float(t.get("price") or 0),
                 "sl":            float(sl_order["price"]) if sl_order.get("price") else None,
+                "open_time":     parse_oanda_time(t["openTime"]) if t.get("openTime") else None,
             })
         return trades
     except Exception as exc:

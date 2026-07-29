@@ -83,15 +83,28 @@ NY_OPEN_MINUTE     = 30
 CANDLE_SETTLE_SECS = 1       # first attempt to read the reference candle this long after it closes
 PRESTAGE_SECS      = 75      # fetch balance/margin/margin-rates this long before the open
 REF_RETRY_SECS     = 20      # keep polling for the reference candle this long before skipping the day
-SPREAD_WAIT_SECS   = 12      # give a blown-out spread this long to normalise before skipping
-PLACE_LEAD_SECS    = 30      # brackets must be resting with OANDA at least this long before the
+SPREAD_WAIT_SECS   = 3       # give a blown-out spread this long to normalise before skipping.
+                             # Lowered from 12 alongside PLACE_LEAD_SECS (2026-07-29) — with only
+                             # ~2s of intended lead time there's no budget left for a long spread
+                             # wait; a spread that's still too wide with this little runway skips
+                             # the symbol just as before, just off a shorter fuse.
+PLACE_LEAD_SECS    = 2       # brackets must be resting with OANDA at least this long before the
                              # bell (2026-07-27: placing after the open meant the wrong-side guard
                              # was reading mid-price *after* the opening burst had already moved,
                              # skipping the side that would've been fine and leaving the other to
-                             # get whipsawed. Reference candle moved back a minute so it closes a
-                             # full PLACE_LEAD_SECS+ before the open, giving real time to fetch it,
-                             # size the trade, and have the stops already resting when the bell
-                             # hits — instead of racing the open to decide)
+                             # get whipsawed. Reference candle moved back a minute so it closes
+                             # well before the open, giving real time to fetch it and size the
+                             # trade before the bell — instead of racing the open to decide).
+                             # Lowered from 30 (2026-07-29): these CFDs trade continuously through
+                             # the NYSE cash open, so a bracket resting 30-40s early isn't waiting
+                             # for a real gap — it's just exposed to whatever the market does in
+                             # that window. Live 2026-07-29: NAS100/US30/XAU all filled and had
+                             # their SL moved (breakeven/checkpoint) *before* 9:30:00 NY, off
+                             # pre-open drift, not a real breakout. Kept at 2s rather than 0 only
+                             # to leave OANDA placement latency some margin; the earliest-fill
+                             # guard below (see EARLY_FILL invalid check) is the real backstop —
+                             # any fill actually confirmed before the open is voided regardless of
+                             # how early the order went resting.
 _EMERGENCY_FLOOR   = 200.0  # minimum emergency-stop threshold (£) — protects tiny accounts
 _EMERGENCY_R_MULT  = 3.0    # scale the threshold to N x the trade's own intended 1R risk,
                              # so it only catches genuine anomalies (SL failed to attach, a
@@ -644,10 +657,12 @@ def _main_loop(
                 # Hold here until the spread-check window actually lines up
                 # with place_deadline. The candle fetch above usually matches
                 # on the first try (no retry needed), so without this wait
-                # the code fell straight through to placement ~29s early —
+                # the code fell straight through to placement early —
                 # PLACE_LEAD_SECS capped the retry loops' deadlines but never
                 # actually delayed placement itself (2026-07-28: orders went
-                # in ~58s before the bell instead of the intended 30s).
+                # in ~58s before the bell instead of the intended lead time).
+                # With PLACE_LEAD_SECS=2/SPREAD_WAIT_SECS=3 this bounds
+                # placement to within ~5s-2s before the bell.
                 hold_until = place_deadline - timedelta(seconds=SPREAD_WAIT_SECS)
                 while not stop_event.is_set():
                     remaining = (hold_until - datetime.now(UTC)).total_seconds()
@@ -824,6 +839,24 @@ def _main_loop(
                     other_id    = p["sell_id"] if direction == "BUY" else p["buy_id"]
                     if other_id:
                         cancel_order(other_id, acct_id, api_key, env_flag)
+
+                    # Void any fill OANDA confirms as having actually happened
+                    # before 9:30:00 NY — a stop resting a couple seconds early
+                    # can still get run over by pre-open drift on these
+                    # continuously-traded CFDs (2026-07-29: NAS100 filled and
+                    # had its SL trailed before the bell off exactly that). The
+                    # bracket's OCO already collapsed the other side on this
+                    # fill, so there's no bracket left to re-arm — flatten and
+                    # sit out the symbol for the day rather than trade on a
+                    # move that happened before the open even occurred.
+                    fill_time = fill.get("open_time")
+                    if fill_time is not None and fill_time < open_utc:
+                        close_trade(fill["trade_id"], acct_id, api_key, env_flag)
+                        notify_fn(
+                            f"ORB — {symbol}: fill at {fill_time.astimezone(NY_TZ).strftime('%H:%M:%S')} "
+                            f"ET was before the 9:30:00 open — voided, closed flat, sitting out {symbol} today."
+                        )
+                        continue
 
                     entry = fill["price"]
                     sl    = fill["sl"]

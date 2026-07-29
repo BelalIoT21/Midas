@@ -71,10 +71,20 @@ ORB_BUFFER_POINTS   = float(os.getenv("ORB_BUFFER_POINTS",   "3.0"))   # fallbac
 # most of the range. Per-symbol offsets, each sized to sit outside that
 # symbol's typical open spread (validated 2026-07-15 on the S5 backtest with
 # per-trade spread cost charged — see backtest_orb.py SPREAD_COST).
+# Halved again 2026-07-29: a buffer sweep (0.15x-2.0x current, S5 backtest,
+# 2025-07-06 to 2026-07-06) showed PF/Net R improving monotonically as the
+# buffer narrows for all 3 symbols — smaller buffer means smaller initial
+# risk, so the same absolute move clears more R (US30 alone: PF 3.40->3.98,
+# +357R->+446R just from this). Stopped at half rather than chasing the
+# sweep's untested extreme (0.15x kept improving with no reversal) because
+# the backtest doesn't model the live spread-guard skip (ORB_MAX_SPREAD_FRAC)
+# or real slippage at very tight brackets — both bite harder as buffer
+# shrinks and neither shows up in backtest P&L. Validate this halving on
+# demo before going tighter.
 ORB_BUFFER_BY_SYMBOL = {
-    "XAU/USD": float(os.getenv("ORB_BUFFER_XAU",  "0.8")),
-    "NAS100":  float(os.getenv("ORB_BUFFER_NAS",  "3.0")),
-    "US30":    float(os.getenv("ORB_BUFFER_US30", "4.0")),
+    "XAU/USD": float(os.getenv("ORB_BUFFER_XAU",  "0.4")),
+    "NAS100":  float(os.getenv("ORB_BUFFER_NAS",  "1.5")),
+    "US30":    float(os.getenv("ORB_BUFFER_US30", "2.0")),
 }
 ORB_WINDOW_MINUTES  = int(os.getenv("ORB_WINDOW_MINUTES",    "15"))   # cancel unfilled stop orders after this long
 ORB_MAX_SPREAD_FRAC = float(os.getenv("ORB_MAX_SPREAD_FRAC", "0.25"))  # skip symbol if spread > this fraction of bracket width at the open

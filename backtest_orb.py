@@ -64,12 +64,19 @@ NY_TZ = ZoneInfo("America/New_York")
 INITIAL_BALANCE = 500.0
 
 # Estimated round-trip spread cost per trade (price points), charged against
-# every fill. Based on OANDA's typical spreads widened for the 9:30 open —
-# stop entries cross the spread going in, stop exits cross it coming out.
+# every fill — stop entries cross the spread going in, stop exits cross it
+# coming out, so round-trip = 2x the one-way bid/ask spread.
+# Updated 2026-07-29 from a live OANDA pricing check (practice account,
+# mid-session, not even the wider 9:30 open spread): one-way spreads read
+# XAU/USD 0.53, NAS100 1.5, US30 3.0 -> round-trip 1.06 / 3.0 / 6.0. The old
+# values below (0.6 / 2.4 / 3.2) were UNDER this even before accounting for
+# the open specifically running wider than a random mid-day snapshot, so
+# every past backtest run here likely understated real spread drag —
+# worst on US30 (old 3.2 vs a mid-day-implied 6.0, i.e. ~2x underestimate).
 SPREAD_COST = {
-    "XAU/USD": 0.6,
-    "NAS100":  2.4,
-    "US30":    3.2,
+    "XAU/USD": 1.1,
+    "NAS100":  3.0,
+    "US30":    6.0,
 }
 
 
