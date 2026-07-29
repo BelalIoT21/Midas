@@ -641,6 +641,22 @@ def _main_loop(
                     if sell_lot > max_lot:
                         sell_lot = max(0.01, round(max_lot, 2))
 
+                # Hold here until the spread-check window actually lines up
+                # with place_deadline. The candle fetch above usually matches
+                # on the first try (no retry needed), so without this wait
+                # the code fell straight through to placement ~29s early —
+                # PLACE_LEAD_SECS capped the retry loops' deadlines but never
+                # actually delayed placement itself (2026-07-28: orders went
+                # in ~58s before the bell instead of the intended 30s).
+                hold_until = place_deadline - timedelta(seconds=SPREAD_WAIT_SECS)
+                while not stop_event.is_set():
+                    remaining = (hold_until - datetime.now(UTC)).total_seconds()
+                    if remaining <= 0:
+                        break
+                    stop_event.wait(min(remaining, 1))
+                if stop_event.is_set():
+                    return symbol, None, f"[warning] {symbol} — stopped before placement, no bracket placed today."
+
                 # Spread guard — stops trigger on bid/ask, not mid, and the
                 # open can blow the spread out to several points. If the
                 # spread is a big fraction of the bracket width, a stop can
