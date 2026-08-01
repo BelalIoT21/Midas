@@ -4,19 +4,17 @@ mt4/scalp_trader.py — Opening Range Breakout (ORB) Auto-Trader
 Strategy:
   • Trades once a day, only at the NYSE cash open (9:30 AM ET, DST-aware)
   • Reference candle is the one BEFORE the bell's own candle (9:28:00-9:28:59
-    ET, not 9:29:00-9:29:59) — it closes a full PLACE_LEAD_SECS+ ahead of
-    9:30:00, so the range is known, the trade is sized, and the stop orders
-    are resting at OANDA before the bell instead of being decided in a race
-    against the opening burst (2026-07-27: placing after the open meant the
-    wrong-side guard below was reading mid-price after the burst had already
-    run, which doesn't make the surviving side any safer). Everything slow
-    (balance, margin available, margin rates) is pre-staged at ~9:29 on top
-    of that. Any side the market has already traded through by placement
-    time is skipped — a stop already behind the market fills instantly at
-    market in a random direction (the 2026-07-14 US30 loss) — and if only
-    one side survives that check, both are skipped, since covering the
-    whole bracket width that fast is a spike/whipsaw signature, not a clean
-    breakout:
+    ET, not 9:29:00-9:29:59) — it closes well ahead of 9:30:00, so the range
+    is known, the trade is sized, and the stop orders are resting at OANDA
+    PLACE_LEAD_SECS (30s) before the bell instead of being decided in a race
+    against the opening burst. Everything slow (balance, margin available,
+    margin rates) is pre-staged at ~9:29 on top of that. Both sides of the
+    bracket always go in, at their correct distance from the opening range —
+    no side is skipped for being "already through" and no fill is voided for
+    landing before 9:30:00 (2026-07-30: skipping on that basis just meant no
+    bracket at all some days). Whichever side the market actually reaches
+    first is taken as the real signal, and its own SL/OCO immediately cancels
+    the other side:
       - a buy-stop  ORB_BUFFER_POINTS above that candle's high
       - a sell-stop ORB_BUFFER_POINTS below that candle's low
     on XAU/USD, NAS100 and US30 simultaneously
@@ -43,7 +41,7 @@ from zoneinfo import ZoneInfo
 from config import (
     DATA_DIR, ORB_RISK_PCT, ORB_BUFFER_POINTS, ORB_BUFFER_BY_SYMBOL,
     ORB_WINDOW_MINUTES, ORB_MAX_SPREAD_FRAC, ORB_DAILY_MAX_LOSS_R,
-    ORB_SKIP_NFP, ORB_SKIP_DATES, ORB_SKIP_ONE_SIDED_SPIKE,
+    ORB_SKIP_NFP, ORB_SKIP_DATES,
 )
 
 logger = logging.getLogger(__name__)
@@ -84,27 +82,23 @@ CANDLE_SETTLE_SECS = 1       # first attempt to read the reference candle this l
 PRESTAGE_SECS      = 75      # fetch balance/margin/margin-rates this long before the open
 REF_RETRY_SECS     = 20      # keep polling for the reference candle this long before skipping the day
 SPREAD_WAIT_SECS   = 3       # give a blown-out spread this long to normalise before skipping.
-                             # Lowered from 12 alongside PLACE_LEAD_SECS (2026-07-29) — with only
-                             # ~2s of intended lead time there's no budget left for a long spread
-                             # wait; a spread that's still too wide with this little runway skips
-                             # the symbol just as before, just off a shorter fuse.
-PLACE_LEAD_SECS    = 2       # brackets must be resting with OANDA at least this long before the
+PLACE_LEAD_SECS    = 30      # brackets must be resting with OANDA at least this long before the
                              # bell (2026-07-27: placing after the open meant the wrong-side guard
                              # was reading mid-price *after* the opening burst had already moved,
                              # skipping the side that would've been fine and leaving the other to
                              # get whipsawed. Reference candle moved back a minute so it closes
                              # well before the open, giving real time to fetch it and size the
                              # trade before the bell — instead of racing the open to decide).
-                             # Lowered from 30 (2026-07-29): these CFDs trade continuously through
-                             # the NYSE cash open, so a bracket resting 30-40s early isn't waiting
-                             # for a real gap — it's just exposed to whatever the market does in
-                             # that window. Live 2026-07-29: NAS100/US30/XAU all filled and had
-                             # their SL moved (breakeven/checkpoint) *before* 9:30:00 NY, off
-                             # pre-open drift, not a real breakout. Kept at 2s rather than 0 only
-                             # to leave OANDA placement latency some margin; the earliest-fill
-                             # guard below (see EARLY_FILL invalid check) is the real backstop —
-                             # any fill actually confirmed before the open is voided regardless of
-                             # how early the order went resting.
+                             # Raised back to 30 (2026-08-01): a lead time of just 2s left almost
+                             # no runway to fetch the reference candle, size the trade and place
+                             # both stop orders before the bell — any hiccup pushed placement past
+                             # the open entirely (2026-07-30 US30/XAU both skipped as
+                             # "already through at the open"). 30s of resting time is intentional
+                             # now: the bracket sits at its correct distance from the range through
+                             # the open, and whichever side the market actually breaks takes the
+                             # fill — cutting the lead time short was never the fix for an early
+                             # fill, it just traded "arrives too early" risk for "doesn't arrive at
+                             # all" risk.
 _EMERGENCY_FLOOR   = 200.0  # minimum emergency-stop threshold (£) — protects tiny accounts
 _EMERGENCY_R_MULT  = 3.0    # scale the threshold to N x the trade's own intended 1R risk,
                              # so it only catches genuine anomalies (SL failed to attach, a
@@ -661,8 +655,8 @@ def _main_loop(
                 # PLACE_LEAD_SECS capped the retry loops' deadlines but never
                 # actually delayed placement itself (2026-07-28: orders went
                 # in ~58s before the bell instead of the intended lead time).
-                # With PLACE_LEAD_SECS=2/SPREAD_WAIT_SECS=3 this bounds
-                # placement to within ~5s-2s before the bell.
+                # With PLACE_LEAD_SECS=30/SPREAD_WAIT_SECS=3 this bounds
+                # placement to within ~33s-30s before the bell.
                 hold_until = place_deadline - timedelta(seconds=SPREAD_WAIT_SECS)
                 while not stop_event.is_set():
                     remaining = (hold_until - datetime.now(UTC)).total_seconds()
@@ -696,41 +690,28 @@ def _main_loop(
                         )
                     stop_event.wait(1)
 
-                # Never hand OANDA a stop that's already on the wrong side of
-                # the market — it fills immediately at market in whatever
-                # direction the first seconds happened to move (the 2026-07-14
-                # US30 loss). If the open already traded through a level, that
-                # breakout is spent; skip the side instead of chasing it.
-                buy_through  = mid is not None and mid >= buy_price
-                sell_through = mid is not None and mid <= sell_price
-
-                # Exactly one side already through isn't just "that side's
-                # breakout is spent" — it means price covered the *entire*
-                # bracket width in the first few seconds after the bell, which
-                # is a spike/whipsaw signature, not a clean break. The
-                # surviving side isn't safer for having been the one left
-                # standing (2026-07-27 NAS100/US30: one side dead-on-arrival
-                # each, the other filled ~a minute later and snapped straight
-                # back through the whole range for a loss). Skip the whole
-                # symbol rather than take the other side on faith.
-                one_sided_spike = ORB_SKIP_ONE_SIDED_SPIKE and (buy_through != sell_through)
-                buy_skipped  = buy_through  or one_sided_spike
-                sell_skipped = sell_through or one_sided_spike
-
+                # Both sides go in every time, at their correct distance from
+                # the opening range, resting PLACE_LEAD_SECS before the bell.
+                # Previously this skipped a side (or the whole symbol) if
+                # price was already through a level by placement time — but
+                # with orders live 30s before the open there's no "already
+                # through" to detect yet, and cutting a side because it might
+                # get run over isn't the fix: it just as often kills the
+                # correct side too. Let the bracket stand; whichever level the
+                # market actually breaks fills, and its own SL/OCO logic below
+                # cancels the other side and manages risk from there.
                 buy_id = sell_id = None
                 t0 = time.perf_counter()
-                if not buy_skipped:
-                    buy_id = place_stop_entry_order(
-                        account_id=acct_id, direction="BUY", stop_price=buy_price, sl=o_low,
-                        lot_size=buy_lot, api_key=api_key, env_flag=env_flag,
-                        instrument=oanda_instr, gtd_time=gtd_time,
-                    )
-                if not sell_skipped:
-                    sell_id = place_stop_entry_order(
-                        account_id=acct_id, direction="SELL", stop_price=sell_price, sl=o_high,
-                        lot_size=sell_lot, api_key=api_key, env_flag=env_flag,
-                        instrument=oanda_instr, gtd_time=gtd_time,
-                    )
+                buy_id = place_stop_entry_order(
+                    account_id=acct_id, direction="BUY", stop_price=buy_price, sl=o_low,
+                    lot_size=buy_lot, api_key=api_key, env_flag=env_flag,
+                    instrument=oanda_instr, gtd_time=gtd_time,
+                )
+                sell_id = place_stop_entry_order(
+                    account_id=acct_id, direction="SELL", stop_price=sell_price, sl=o_high,
+                    lot_size=sell_lot, api_key=api_key, env_flag=env_flag,
+                    instrument=oanda_instr, gtd_time=gtd_time,
+                )
                 place_ms   = (time.perf_counter() - t0) * 1000
                 before_open = (open_utc - datetime.now(UTC)).total_seconds()
 
@@ -742,35 +723,22 @@ def _main_loop(
                 logger.info(
                     f"[orb] {symbol} — buy_id={buy_id} sell_id={sell_id} "
                     f"buy_lot={buy_lot} sell_lot={sell_lot} mid={mid} spread={spread} "
-                    f"buy_skipped={buy_skipped} sell_skipped={sell_skipped} "
-                    f"one_sided_spike={one_sided_spike} "
                     f"placement={place_ms:.0f}ms, {before_open:+.2f}s before the bell"
                 )
                 if not buy_id and not sell_id:
-                    # A rejected/skipped pair must not look identical to a
-                    # real bracket going live. Report the failure instead.
-                    if buy_through and sell_through:
-                        why = f"open gapped through BOTH levels (mid {fmt(mid)}) — no valid breakout left"
-                    elif one_sided_spike:
-                        why = f"one side already through at the open (mid {fmt(mid)}) — spike/whipsaw, skipping both sides"
-                    else:
-                        why = "both stop orders were rejected by OANDA"
+                    why = "both stop orders were rejected by OANDA"
                     logger.warning(f"[orb] {symbol} — no bracket placed: {why}")
                     return symbol, None, f"[warning] {symbol} — {why}, no bracket placed today."
 
-                def _tag(oid, was_through, was_skipped):
-                    if was_through:
-                        return "  [SKIPPED — open already through this level]"
-                    if was_skipped:
-                        return "  [SKIPPED — other side already through, spike/whipsaw open]"
+                def _tag(oid):
                     return "" if oid else "  [REJECTED]"
 
                 msg = (
                     f"ORB Bracket — {symbol}\n"
                     f"{'='*28}\n"
                     f"Opening range: {fmt(o_low)} - {fmt(o_high)}\n"
-                    f"BUY stop  @ {fmt(buy_price)}  (lot {buy_lot}){_tag(buy_id, buy_through, buy_skipped)}\n"
-                    f"SELL stop @ {fmt(sell_price)}  (lot {sell_lot}){_tag(sell_id, sell_through, sell_skipped)}\n"
+                    f"BUY stop  @ {fmt(buy_price)}  (lot {buy_lot}){_tag(buy_id)}\n"
+                    f"SELL stop @ {fmt(sell_price)}  (lot {sell_lot}){_tag(sell_id)}\n"
                     f"No TP — checkpoint trail  |  cancels in {ORB_WINDOW_MINUTES}m if unfilled"
                 )
                 entry = {"oanda": oanda_instr, "buy_id": buy_id, "sell_id": sell_id, "resolved": False}
@@ -840,24 +808,13 @@ def _main_loop(
                     if other_id:
                         cancel_order(other_id, acct_id, api_key, env_flag)
 
-                    # Void any fill OANDA confirms as having actually happened
-                    # before 9:30:00 NY — a stop resting a couple seconds early
-                    # can still get run over by pre-open drift on these
-                    # continuously-traded CFDs (2026-07-29: NAS100 filled and
-                    # had its SL trailed before the bell off exactly that). The
-                    # bracket's OCO already collapsed the other side on this
-                    # fill, so there's no bracket left to re-arm — flatten and
-                    # sit out the symbol for the day rather than trade on a
-                    # move that happened before the open even occurred.
-                    fill_time = fill.get("open_time")
-                    if fill_time is not None and fill_time < open_utc:
-                        close_trade(fill["trade_id"], acct_id, api_key, env_flag)
-                        notify_fn(
-                            f"ORB — {symbol}: fill at {fill_time.astimezone(NY_TZ).strftime('%H:%M:%S')} "
-                            f"ET was before the 9:30:00 open — voided, closed flat, sitting out {symbol} today."
-                        )
-                        continue
-
+                    # Brackets now rest PLACE_LEAD_SECS (30s) before the bell
+                    # on purpose, so a fill landing slightly ahead of 9:30:00
+                    # is expected, not a fault to void — the stop is sitting
+                    # at its correct breakout distance from the opening
+                    # range, and whichever side the market actually reaches
+                    # first is the real signal. Just take the fill and start
+                    # trailing it like any other.
                     entry = fill["price"]
                     sl    = fill["sl"]
                     if sl is None:

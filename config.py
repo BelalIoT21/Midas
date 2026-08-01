@@ -96,12 +96,3 @@ ORB_DAILY_MAX_LOSS_R = float(os.getenv("ORB_DAILY_MAX_LOSS_R", "2.0")) # cancel 
 ORB_SKIP_NFP        = os.getenv("ORB_SKIP_NFP", "false").lower() == "true"
 # Extra no-trade dates (comma-separated YYYY-MM-DD), e.g. CPI mornings:
 ORB_SKIP_DATES      = {d.strip() for d in os.getenv("ORB_SKIP_DATES", "").split(",") if d.strip()}
-# 2026-07-27: NAS100 and US30 both had exactly one side already through at
-# placement (the existing wrong-side guard skipped it), left the other side's
-# stop live, it filled a minute later, and reversed straight back through the
-# whole opening range for a loss (-395R, -410R). Trading the full bracket
-# width in the first few seconds is a spike/whipsaw signature, not a clean
-# breakout — the surviving side isn't safer just because it wasn't the one
-# that got skipped. Default on; flip off if a backtest sweep shows it's
-# cutting more clean trend days than whipsaws.
-ORB_SKIP_ONE_SIDED_SPIKE = os.getenv("ORB_SKIP_ONE_SIDED_SPIKE", "true").lower() == "true"

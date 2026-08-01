@@ -27,12 +27,10 @@ Usage:
 
 --s5 replays the fill window on 5-second OANDA candles instead of 1-minute
 bars, modelling what the live bot actually does:
-  - orders go live PLACE_LEAD_SECS before the bell (not after it); the S5
-    bars between the reference candle's close and that point are treated
-    as pre-placement
-  - the wrong-side guard: any level traded through during that pre-placement
-    window is skipped for the day, exactly like the live mid-price check;
-    if only one side survived, both are skipped (one-sided spike guard)
+  - orders go live PLACE_LEAD_SECS (30s) before the bell and both sides stay
+    resting through the whole entry window — no wrong-side guard, no voiding
+    a fill for landing before 9:30:00; whichever level the market reaches
+    first is the fill, exactly like the live bot
 Exits still run on 1-min bars (trades last minutes-to-hours; the S5 detail
 only matters in the first seconds).
 """
@@ -55,7 +53,7 @@ from data.oanda_candles import fetch_historical_range
 from mt4.scalp_trader import SYMBOLS, BREAKEVEN_PCT, CHECKPOINT_PCT, PLACE_LEAD_SECS, _pullback_frac_for
 from config import (
     ORB_RISK_PCT, ORB_BUFFER_POINTS, ORB_BUFFER_BY_SYMBOL, ORB_WINDOW_MINUTES,
-    ORB_SKIP_NFP, ORB_SKIP_DATES, ORB_SKIP_ONE_SIDED_SPIKE,
+    ORB_SKIP_NFP, ORB_SKIP_DATES,
 )
 
 UTC   = timezone.utc
@@ -196,24 +194,16 @@ def _find_fill_s5(df_1m: pd.DataFrame, df_s5: pd.DataFrame, open_utc: datetime,
     buy_price  = o_high + buffer
     sell_price = o_low  - buffer
 
-    # Orders are resting by open_utc - PLACE_LEAD_SECS; the S5 bars between
-    # the reference candle's close and that point are pre-placement. Wrong-
-    # side guard: a level traded through before the orders existed is
-    # skipped for the day (live: the mid-price check at placement time).
+    # Orders are resting by open_utc - PLACE_LEAD_SECS (30s before the bell)
+    # and both sides stay live from there through the whole entry window — no
+    # wrong-side guard, no voiding a fill for landing before 9:30:00. That
+    # matches the live bot as of 2026-08-01: skipping a side/symbol because a
+    # level was "already through" just meant no bracket some days, and cutting
+    # a fill that happened a few seconds early wasn't the fix either — the
+    # stop is resting at its correct breakout distance the whole time, so
+    # whichever side the market actually reaches first is the real signal.
     live_from  = open_utc - timedelta(seconds=PLACE_LEAD_SECS)
     window_end = open_utc + timedelta(minutes=ORB_WINDOW_MINUTES)
-
-    pre = df_s5[(df_s5.index >= open_utc - timedelta(minutes=1)) & (df_s5.index < live_from)]
-    buy_dead  = bool((pre["high"] >= buy_price).any()) if not pre.empty else False
-    sell_dead = bool((pre["low"]  <= sell_price).any()) if not pre.empty else False
-    # Mirrors the live one-sided-spike guard: covering the whole bracket
-    # width in the pre-placement window is a whipsaw signature even when
-    # only one level was technically touched — skip both sides, not just
-    # the one that was hit.
-    if ORB_SKIP_ONE_SIDED_SPIKE and (buy_dead != sell_dead):
-        return None
-    if buy_dead and sell_dead:
-        return None
 
     window = df_s5[(df_s5.index >= live_from) & (df_s5.index < window_end)]
     if window.empty:
@@ -221,8 +211,8 @@ def _find_fill_s5(df_1m: pd.DataFrame, df_s5: pd.DataFrame, open_utc: datetime,
 
     for ts, bar in window.iterrows():
         o, h, l = bar["open"], bar["high"], bar["low"]
-        buy_hit  = (not buy_dead)  and h >= buy_price
-        sell_hit = (not sell_dead) and l <= sell_price
+        buy_hit  = h >= buy_price
+        sell_hit = l <= sell_price
         if buy_hit and sell_hit:
             if abs(o - buy_price) <= abs(o - sell_price):
                 return "BUY", buy_price, o_low, ts
@@ -456,7 +446,7 @@ def main() -> None:
     parser.add_argument("--start", type=str, default=None)
     parser.add_argument("--end",   type=str, default=None)
     parser.add_argument("--s5", action="store_true",
-                        help="replay fills on 5-second candles (models placement latency + wrong-side guard)")
+                        help="replay fills on 5-second candles (models placement latency, 30s-early resting brackets)")
     parser.add_argument("--raw", action="store_true",
                         help="skip the per-trade spread charge (optimistic mid-price fills)")
     parser.add_argument("--breakdown", action="store_true",
