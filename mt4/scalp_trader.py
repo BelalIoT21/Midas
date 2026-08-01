@@ -81,7 +81,12 @@ NY_OPEN_MINUTE     = 30
 CANDLE_SETTLE_SECS = 1       # first attempt to read the reference candle this long after it closes
 PRESTAGE_SECS      = 75      # fetch balance/margin/margin-rates this long before the open
 REF_RETRY_SECS     = 20      # keep polling for the reference candle this long before skipping the day
-SPREAD_WAIT_SECS   = 3       # give a blown-out spread this long to normalise before skipping.
+SPREAD_WAIT_SECS   = 12      # give a blown-out spread this long to normalise before skipping.
+                             # Was cut to 3s (2026-07-29) purely because PLACE_LEAD_SECS=2 left no
+                             # budget for a longer wait — now that lead time is back to 30s there's
+                             # ~29s of runway before this even starts, so restore the original 12s
+                             # instead of skipping symbols on a spread that would've settled given
+                             # a few more seconds.
 PLACE_LEAD_SECS    = 30      # brackets must be resting with OANDA at least this long before the
                              # bell (2026-07-27: placing after the open meant the wrong-side guard
                              # was reading mid-price *after* the opening burst had already moved,
@@ -630,23 +635,13 @@ def _main_loop(
                 o_low  = float(match["low"].iloc[0])
                 logger.info(f"[orb] {symbol} — opening range {o_low}-{o_high}, balance={balance}")
 
-                buffer     = ORB_BUFFER_BY_SYMBOL.get(symbol, ORB_BUFFER_POINTS)
-                buy_price  = o_high + buffer
-                sell_price = o_low  - buffer
-                buy_risk   = buy_price - o_low     # SL on fill = opposite side of the range
-                sell_risk  = o_high - sell_price
-
-                buy_lot  = _lot_size(symbol, balance, buy_risk,  ORB_RISK_PCT)
-                sell_lot = _lot_size(symbol, balance, sell_risk, ORB_RISK_PCT)
-
-                margin_rate = staged_margin_rates.get(symbol)
-                if margin_available is not None and margin_rate:
-                    per_symbol_margin = (margin_available / len(SYMBOLS)) * 0.90
-                    max_lot = per_symbol_margin / (buy_price * margin_rate * 100)
-                    if buy_lot > max_lot:
-                        buy_lot = max(0.01, round(max_lot, 2))
-                    if sell_lot > max_lot:
-                        sell_lot = max(0.01, round(max_lot, 2))
+                buffer      = ORB_BUFFER_BY_SYMBOL.get(symbol, ORB_BUFFER_POINTS)
+                # These are the range-anchored levels, used only to size the
+                # spread guard below (bracket_width) before price is checked.
+                # Final buy_price/sell_price get re-anchored to current price
+                # after the spread-check loop below — see that comment for why.
+                raw_buy_price  = o_high + buffer
+                raw_sell_price = o_low  - buffer
 
                 # Hold here until the spread-check window actually lines up
                 # with place_deadline. The candle fetch above usually matches
@@ -671,7 +666,7 @@ def _main_loop(
                 # spread is a big fraction of the bracket width, a stop can
                 # fire on spread noise with no real breakout behind it. Give
                 # it a few seconds to normalise, then skip the symbol.
-                bracket_width   = buy_price - sell_price
+                bracket_width   = raw_buy_price - raw_sell_price
                 spread_deadline = min(place_deadline, datetime.now(UTC) + timedelta(seconds=SPREAD_WAIT_SECS))
                 mid = spread = None
                 while not stop_event.is_set():
@@ -690,16 +685,44 @@ def _main_loop(
                         )
                     stop_event.wait(1)
 
+                # Re-anchor the entry levels to current price, not just the
+                # (by now 30-90s stale) reference candle. Orders rest from
+                # here until 9:30:00 — if the raw range-anchored level is
+                # already within `buffer` of where price actually is, the
+                # remaining pre-open seconds of ordinary drift can trigger it
+                # on noise, before the real open ever happens. Pushing the
+                # level out to `buffer` past *current* price means only a
+                # genuine move from here can reach it — the open, not the
+                # walk-up to it. If price hasn't drifted, this is a no-op
+                # (raw level already satisfies the buffer from current price).
+                buy_price  = max(raw_buy_price,  mid + buffer) if mid is not None else raw_buy_price
+                sell_price = min(raw_sell_price, mid - buffer) if mid is not None else raw_sell_price
+
+                buy_risk   = buy_price - o_low     # SL on fill = opposite side of the range
+                sell_risk  = o_high - sell_price
+
+                buy_lot  = _lot_size(symbol, balance, buy_risk,  ORB_RISK_PCT)
+                sell_lot = _lot_size(symbol, balance, sell_risk, ORB_RISK_PCT)
+
+                margin_rate = staged_margin_rates.get(symbol)
+                if margin_available is not None and margin_rate:
+                    per_symbol_margin = (margin_available / len(SYMBOLS)) * 0.90
+                    max_lot = per_symbol_margin / (buy_price * margin_rate * 100)
+                    if buy_lot > max_lot:
+                        buy_lot = max(0.01, round(max_lot, 2))
+                    if sell_lot > max_lot:
+                        sell_lot = max(0.01, round(max_lot, 2))
+
                 # Both sides go in every time, at their correct distance from
-                # the opening range, resting PLACE_LEAD_SECS before the bell.
+                # current price, resting PLACE_LEAD_SECS before the bell.
                 # Previously this skipped a side (or the whole symbol) if
                 # price was already through a level by placement time — but
-                # with orders live 30s before the open there's no "already
-                # through" to detect yet, and cutting a side because it might
-                # get run over isn't the fix: it just as often kills the
-                # correct side too. Let the bracket stand; whichever level the
-                # market actually breaks fills, and its own SL/OCO logic below
-                # cancels the other side and manages risk from there.
+                # the re-anchoring above already keeps both levels genuinely
+                # out of reach of pre-open drift, so there's no "already
+                # through" state to detect anymore. Let the bracket stand;
+                # whichever level the market actually breaks fills, and its
+                # own SL/OCO logic below cancels the other side and manages
+                # risk from there.
                 buy_id = sell_id = None
                 t0 = time.perf_counter()
                 buy_id = place_stop_entry_order(
@@ -757,7 +780,18 @@ def _main_loop(
             _set_last_traded_date(chat_id, today)
 
             if not pending:
-                notify_fn("ORB — no brackets placed on any symbol today, see warnings above.")
+                # With no more routine per-symbol skips (wrong-side guard,
+                # one-sided-spike guard both removed), all 3 symbols failing
+                # to place together is no longer an expected outcome — it
+                # means something broke (OANDA rejecting orders, spread
+                # stuck wide, candle feed down), not normal daily variance.
+                # Loud alert instead of a message easy to miss in the noise.
+                logger.warning(f"[orb] {today} — no brackets placed on ANY symbol, see per-symbol warnings above")
+                notify_fn(
+                    "🚨 [alert] ORB — no brackets placed on ANY symbol today, see warnings "
+                    "above. All 3 markets failing together usually means something's broken "
+                    "(OANDA rejections, stuck-wide spread, feed down) — check now."
+                )
                 continue
 
             # ── Watch for fills until the entry window closes ─────────────

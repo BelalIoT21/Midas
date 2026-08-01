@@ -59,11 +59,10 @@ RISK_PCT_BY_SYMBOL = {
 # spread out to several points, so a 1pt buffer can fire on spread noise
 # with no real breakout behind it. 3.0 keeps the stops outside typical
 # open-spread territory. Validate with `backtest_orb.py --s5` (5-second
-# fills, models the ~1s placement latency + wrong-side guard).
-# NOTE: the backtest assumes fills at the exact stop price — live orders go
-# in ~9:30:01 (account data pre-staged at 9:29, wrong-side guard skips any
-# level the open already traded through), so live results will trail the
-# backtest slightly on fast-gap days.
+# fills, models the ~30s-early resting brackets).
+# NOTE: the backtest assumes fills at the exact stop price — live orders
+# cross the spread on fill, so live results will trail the backtest slightly
+# (the spread charge in backtest_orb.py's SPREAD_COST approximates this).
 ORB_RISK_PCT        = float(os.getenv("ORB_RISK_PCT",        "0.03"))  # 3% per trade, all symbols
 ORB_BUFFER_POINTS   = float(os.getenv("ORB_BUFFER_POINTS",   "3.0"))   # fallback stop offset for symbols not in the map below
 # Flat points meant wildly different things per market: 3.0pts on US30
@@ -71,20 +70,28 @@ ORB_BUFFER_POINTS   = float(os.getenv("ORB_BUFFER_POINTS",   "3.0"))   # fallbac
 # most of the range. Per-symbol offsets, each sized to sit outside that
 # symbol's typical open spread (validated 2026-07-15 on the S5 backtest with
 # per-trade spread cost charged — see backtest_orb.py SPREAD_COST).
-# Halved again 2026-07-29: a buffer sweep (0.15x-2.0x current, S5 backtest,
-# 2025-07-06 to 2026-07-06) showed PF/Net R improving monotonically as the
-# buffer narrows for all 3 symbols — smaller buffer means smaller initial
-# risk, so the same absolute move clears more R (US30 alone: PF 3.40->3.98,
-# +357R->+446R just from this). Stopped at half rather than chasing the
-# sweep's untested extreme (0.15x kept improving with no reversal) because
-# the backtest doesn't model the live spread-guard skip (ORB_MAX_SPREAD_FRAC)
-# or real slippage at very tight brackets — both bite harder as buffer
-# shrinks and neither shows up in backtest P&L. Validate this halving on
-# demo before going tighter.
+# Widened sharply 2026-08-01: the 2026-07-29 halving above was tuned against
+# a backtest that couldn't see real pre-open price action at all (the S5
+# fetch window started exactly at the open, so pre-open fills were silently
+# absent from every past sweep — see backtest_orb.py history). Once fixed to
+# actually fetch the pre-open window, live-matching data showed the opposite
+# of what that sweep found: at the old tight buffers, 60-90%+ of fills were
+# happening in the last 20-90s *before* 9:30:00 on ordinary pre-open drift,
+# not the real breakout — and those pre-open fills won far less often
+# (35-50% WR) than fills that happened after the actual open (50-80% WR).
+# A buffer sweep against the corrected backtest (85 trading days,
+# 2026-04-02 to 2026-07-31, real spread charged) confirms: widening the
+# buffer until pre-open drift can no longer reach it before the bell pushes
+# WR/PF up across all 3 symbols. Combined 3-symbol result at these values:
+# 42.0%->60.5% WR, PF 1.09->1.73, +15.98R->+64.52R, max DD 66.3%->22.1%
+# (XAU/USD alone was a net LOSER at the old buffer: -17.04R -> +9.16R here).
+# Tradeoff: XAU/USD's fill rate drops to ~93% (buffer is wide enough that the
+# range sometimes isn't covered within ORB_WINDOW_MINUTES) — an honest cost
+# of the wider stop, already reflected in the numbers above.
 ORB_BUFFER_BY_SYMBOL = {
-    "XAU/USD": float(os.getenv("ORB_BUFFER_XAU",  "0.4")),
-    "NAS100":  float(os.getenv("ORB_BUFFER_NAS",  "1.5")),
-    "US30":    float(os.getenv("ORB_BUFFER_US30", "2.0")),
+    "XAU/USD": float(os.getenv("ORB_BUFFER_XAU",  "6.0")),
+    "NAS100":  float(os.getenv("ORB_BUFFER_NAS",  "12.0")),
+    "US30":    float(os.getenv("ORB_BUFFER_US30", "25.0")),
 }
 ORB_WINDOW_MINUTES  = int(os.getenv("ORB_WINDOW_MINUTES",    "15"))   # cancel unfilled stop orders after this long
 ORB_MAX_SPREAD_FRAC = float(os.getenv("ORB_MAX_SPREAD_FRAC", "0.25"))  # skip symbol if spread > this fraction of bracket width at the open

@@ -64,17 +64,18 @@ INITIAL_BALANCE = 500.0
 # Estimated round-trip spread cost per trade (price points), charged against
 # every fill — stop entries cross the spread going in, stop exits cross it
 # coming out, so round-trip = 2x the one-way bid/ask spread.
-# Updated 2026-07-29 from a live OANDA pricing check (practice account,
-# mid-session, not even the wider 9:30 open spread): one-way spreads read
-# XAU/USD 0.53, NAS100 1.5, US30 3.0 -> round-trip 1.06 / 3.0 / 6.0. The old
-# values below (0.6 / 2.4 / 3.2) were UNDER this even before accounting for
-# the open specifically running wider than a random mid-day snapshot, so
-# every past backtest run here likely understated real spread drag —
-# worst on US30 (old 3.2 vs a mid-day-implied 6.0, i.e. ~2x underestimate).
+# Updated 2026-08-01 from real historical OANDA bid/ask S5 candles (practice
+# account), sampled in a +-35s window around the actual 9:30 NY open across
+# the last 45 trading days per symbol (not a random mid-session snapshot —
+# see scratchpad/open_spread_check.py methodology). Average one-way spreads
+# at the open: XAU/USD 0.629, NAS100 2.246, US30 4.717 -> round-trip 1.26 /
+# 4.49 / 9.43. The previous values (1.1 / 3.0 / 6.0) came from a mid-session
+# check and understated the open specifically, worst on the indices (NAS100
+# +50%, US30 +57%) — the open genuinely trades wider than mid-day.
 SPREAD_COST = {
-    "XAU/USD": 1.1,
-    "NAS100":  3.0,
-    "US30":    6.0,
+    "XAU/USD": 1.26,
+    "NAS100":  4.49,
+    "US30":    9.43,
 }
 
 
@@ -139,11 +140,22 @@ def _fetch_s5_window(symbol: str, start: datetime, end: datetime, api_key: str, 
     return df.set_index("datetime").sort_index()
 
 
+# Buffer beyond PLACE_LEAD_SECS so the S5 fetch window always covers the
+# brackets' actual resting period, plus margin for future lead-time changes.
+_S5_PRE_OPEN_BUFFER_SECS = 30
+
 def _build_s5_data(symbol: str, start_dt: datetime, end_dt: datetime,
                    api_key: str, env_flag: str, cache_dir: Path) -> pd.DataFrame:
-    """S5 candles for every trading day's fill window, cached as one parquet."""
+    """S5 candles for every trading day's fill window, cached as one parquet.
+    Starts PLACE_LEAD_SECS+buffer before the open — brackets rest live from
+    open_utc - PLACE_LEAD_SECS, so fetching from open_utc onward (as this did
+    before 2026-08-01) silently couldn't simulate any fill in that pre-open
+    window at all. The cache filename bakes in the lead time so a later
+    PLACE_LEAD_SECS change can't silently reuse a window that's now too
+    short."""
     safe_sym   = symbol.replace("/", "")
-    cache_file = cache_dir / f"{safe_sym}_s5open_{start_dt.date()}_{end_dt.date()}.parquet"
+    lead_secs  = PLACE_LEAD_SECS + _S5_PRE_OPEN_BUFFER_SECS
+    cache_file = cache_dir / f"{safe_sym}_s5open_{start_dt.date()}_{end_dt.date()}_lead{lead_secs}.parquet"
     if cache_file.exists():
         df = pd.read_parquet(cache_file)
         print(f"  {symbol}: {len(df):,} S5 bars (cached)")
@@ -157,7 +169,7 @@ def _build_s5_data(symbol: str, start_dt: datetime, end_dt: datetime,
             open_utc = _ny_open_utc(d)
             try:
                 win = _fetch_s5_window(
-                    symbol, open_utc,
+                    symbol, open_utc - timedelta(seconds=lead_secs),
                     open_utc + timedelta(minutes=ORB_WINDOW_MINUTES + 1),
                     api_key, env_flag,
                 )
@@ -191,19 +203,35 @@ def _find_fill_s5(df_1m: pd.DataFrame, df_s5: pd.DataFrame, open_utc: datetime,
 
     o_high = float(ref["high"].iloc[0])
     o_low  = float(ref["low"].iloc[0])
-    buy_price  = o_high + buffer
-    sell_price = o_low  - buffer
+    raw_buy_price  = o_high + buffer
+    raw_sell_price = o_low  - buffer
 
     # Orders are resting by open_utc - PLACE_LEAD_SECS (30s before the bell)
     # and both sides stay live from there through the whole entry window — no
-    # wrong-side guard, no voiding a fill for landing before 9:30:00. That
-    # matches the live bot as of 2026-08-01: skipping a side/symbol because a
-    # level was "already through" just meant no bracket some days, and cutting
-    # a fill that happened a few seconds early wasn't the fix either — the
-    # stop is resting at its correct breakout distance the whole time, so
-    # whichever side the market actually reaches first is the real signal.
+    # wrong-side guard, no voiding a fill for landing before 9:30:00 (matches
+    # the live bot as of 2026-08-01).
     live_from  = open_utc - timedelta(seconds=PLACE_LEAD_SECS)
     window_end = open_utc + timedelta(minutes=ORB_WINDOW_MINUTES)
+
+    # Re-anchor to current price at placement time (2026-08-01), same as the
+    # live bot: the reference candle is 30-90s stale by live_from, so a level
+    # anchored purely to it can already be within `buffer` of wherever price
+    # has drifted to — meaning ordinary pre-open wobble in the remaining
+    # seconds before 9:30:00 could trigger it, not a real breakout. Approximate
+    # "current price at live_from" as the last S5 close at/before that instant
+    # (or the first bar's open if the window starts exactly there).
+    pre_live = df_s5[df_s5.index <= live_from]
+    if not pre_live.empty:
+        mid_at_placement = float(pre_live.iloc[-1]["close"])
+    else:
+        first_bar = df_s5[df_s5.index >= live_from]
+        mid_at_placement = float(first_bar.iloc[0]["open"]) if not first_bar.empty else None
+
+    if mid_at_placement is not None:
+        buy_price  = max(raw_buy_price,  mid_at_placement + buffer)
+        sell_price = min(raw_sell_price, mid_at_placement - buffer)
+    else:
+        buy_price, sell_price = raw_buy_price, raw_sell_price
 
     window = df_s5[(df_s5.index >= live_from) & (df_s5.index < window_end)]
     if window.empty:
