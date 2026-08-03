@@ -88,9 +88,46 @@ ORB_BUFFER_POINTS   = float(os.getenv("ORB_BUFFER_POINTS",   "3.0"))   # fallbac
 # Tradeoff: XAU/USD's fill rate drops to ~93% (buffer is wide enough that the
 # range sometimes isn't covered within ORB_WINDOW_MINUTES) — an honest cost
 # of the wider stop, already reflected in the numbers above.
+# Re-swept 2026-08-03 after a rough XAU/NAS live session (NAS100 whipsawed:
+# filled and stopped out within the same minute, £-543, "faked out"). First
+# pass re-swept against backtest_orb.py's existing 1-min-only exit sim and
+# looked clean for a small XAU widen — but that sim only walks 1-min bars
+# STARTING AFTER the fill's own candle (`df_1m[df_1m.index > fill_ts]`), so
+# it is structurally blind to exactly this failure mode (a same-minute
+# stop-out never gets scored). Rebuilt the exit walk to run on S5 bars
+# (same data already fetched for fill detection) for as long as S5 coverage
+# exists post-fill, falling back to 1-min bars only once it runs out — see
+# scratchpad buffer_sweep_s5exit.py. Under the corrected sim the picture
+# changed substantially:
+#   - NAS100: current 12.0 sits in a flat/~breakeven dead zone (NetR ~0-8
+#     across 10-20 in the 120-day sweep); 6.0 backtests clearly better
+#     (NetR +21.58, WR 66.3%, PF 2.00). But inspecting the actual 2026-08-03
+#     minute candles showed the live loss wasn't gradual pre-open drift —
+#     the entire open (13:30 UTC) printed ONE 1-min candle spanning high
+#     28,322.70 / low 28,244.00, so both the buy (28,320.4) and sell
+#     (28,274.6) triggers sat inside a single 60s bar. The buy side only
+#     cleared its trigger by 2.3 points before the 78-point crash — i.e. a
+#     buffer of ~15-16 (not much wider than 12) would have kept that whipsaw
+#     entry from firing at all today, leaving only the correct sell. Went
+#     with 16.0: backtest-neutral in the 120-day sweep (that whole 10-20
+#     range is a wash either way) but specifically closes the failure mode
+#     that actually happened, per direct inspection rather than the sweep's
+#     aggregate. 6.0 remains the backtest-optimal value if this doesn't
+#     hold up over more live sessions.
+#   - XAU/USD: corrected numbers were erratic at 1pt resolution (6.0->+7.98,
+#     7.0->-4.46, 8.0->+18.88 — a single point flipping sign is a small-
+#     sample artifact on ~55-69 trades, not a real signal). Reverted the
+#     8-01 same-day 6.0->7.0 change; left at the pre-existing 6.0. (Today's
+#     candles showed a tighter buffer would've caught more of a clean trend
+#     day here too, but the 120-day sweep says tight buffers are net losers
+#     overall — not chasing one good trend day into that.)
+#   - US30: corrected sweep hinted 35.0 > current 25.0 (+7.14 vs +5.01) but
+#     the signal is weaker and US30 had no live issue, so left unchanged.
+# Re-run a sweep with the S5-resolution exit sim (not the plain 1-min one)
+# before changing these again off a single day's result.
 ORB_BUFFER_BY_SYMBOL = {
     "XAU/USD": float(os.getenv("ORB_BUFFER_XAU",  "6.0")),
-    "NAS100":  float(os.getenv("ORB_BUFFER_NAS",  "12.0")),
+    "NAS100":  float(os.getenv("ORB_BUFFER_NAS",  "16.0")),
     "US30":    float(os.getenv("ORB_BUFFER_US30", "25.0")),
 }
 ORB_WINDOW_MINUTES  = int(os.getenv("ORB_WINDOW_MINUTES",    "15"))   # cancel unfilled stop orders after this long
