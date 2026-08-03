@@ -51,7 +51,23 @@ NY_TZ = ZoneInfo("America/New_York")
 
 # ── Strategy constants ─────────────────────────────────────────────────────────
 POLL_SECS          = 1      # scan / trail interval in seconds
-CHECKPOINT_PCT     = 0.15   # lock SL to the last-passed N×risk checkpoint on a reversal candle
+# CHECKPOINT_PCT/PULLBACK_FRAC widened 2026-08-03: direct inspection of the live
+# trade log showed 68% of all XAU winners were closing at just 0.15-0.2R (the
+# old CHECKPOINT_PCT) — the trail was locking in on the first tiny pullback
+# after clearing the first checkpoint (giveback tolerance was only
+# 0.30*0.15=0.045R, a hair-trigger). avg win size was flat (~0.3-0.4R)
+# regardless of entry buffer, proving buffer distance was never the lever —
+# the trail was cutting every trade short before it could ride a real move.
+# Swept CHECKPOINT_PCT x PULLBACK_FRAC on the full 12mo S5-resolution
+# backtest at unchanged buffers/trade count (729 trades/yr, both years).
+# Picked by risk-adjusted return (NetR/MaxDD), not raw NetR — raw NetR kept
+# climbing the looser the trail got (up to +534R at the extreme), but that
+# was just trading more drawdown for a worse ratio (MaxDD 17.76R->66.21R,
+# NetR/MaxDD 0.35->8.08 at the loosest tested value). NetR/MaxDD actually
+# peaks at CHECKPOINT_PCT=0.25, PULLBACK_FRAC=1.00: PF 1.04->1.83,
+# NetR +6.30->+187.10R/yr, and MaxDD *drops* 17.76R->13.30R despite the
+# profit increase (ratio 0.35->14.06, the best of the whole grid).
+CHECKPOINT_PCT     = 0.25   # lock SL to the last-passed N×risk checkpoint on a reversal candle
 BREAKEVEN_PCT      = 0.25   # move SL to entry (zero risk) once real R reaches this. Raised from
                              # 0.08 (2026-07-22) — a stop-entry fill already confirms breakout
                              # momentum, so a tiny post-fill tick shouldn't be treated as a
@@ -67,15 +83,15 @@ BREAKEVEN_PCT      = 0.25   # move SL to entry (zero risk) once real R reaches t
                              # CHECKPOINT_PCT (0.15-0.30, all identical) clears +266.81R, WR
                              # 57.5%, and cuts scratch-at-breakeven exits from 21 to 13 — this
                              # is the actual mechanism at work, not a specific magic number.
-PULLBACK_FRAC      = 0.30   # trail trigger at checkpoint 1: lock the last-passed checkpoint
+PULLBACK_FRAC      = 1.00   # trail trigger at checkpoint 1: lock the last-passed checkpoint
                              # once price gives back this fraction of one checkpoint's distance
                              # from peak — reacts every poll (~1s) instead of waiting up to 60s
                              # for a full 1-min reversal candle to close
-PULLBACK_FRAC_STEPS = {2: 0.60, 3: 1.00}   # from checkpoint 2 onward, loosen the giveback
+PULLBACK_FRAC_STEPS = {2: 2.00, 3: 3.33}   # from checkpoint 2 onward, loosen the giveback
                              # tolerance instead of holding it at PULLBACK_FRAC forever — a
                              # trade that's proven itself past the first checkpoint gets more
-                             # room, instead of every winner being clipped at the same ~0.045R
-                             # blip (measured live: every win closed at 0.15-0.30R, <1min held)
+                             # room. Scaled proportionally with the 2026-08-03 PULLBACK_FRAC
+                             # change to preserve the original ratio (2x / 3.33x base).
 NY_OPEN_HOUR       = 9
 NY_OPEN_MINUTE     = 30
 CANDLE_SETTLE_SECS = 1       # first attempt to read the reference candle this long after it closes
