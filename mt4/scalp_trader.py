@@ -83,16 +83,32 @@ BREAKEVEN_PCT      = 0.25   # move SL to entry (zero risk) once real R reaches t
                              # CHECKPOINT_PCT (0.15-0.30, all identical) clears +266.81R, WR
                              # 57.5%, and cuts scratch-at-breakeven exits from 21 to 13 — this
                              # is the actual mechanism at work, not a specific magic number.
-PULLBACK_FRAC      = 1.00   # trail trigger at checkpoint 1: lock the last-passed checkpoint
+PULLBACK_FRAC      = 0.50   # trail trigger at checkpoint 1: lock the last-passed checkpoint
                              # once price gives back this fraction of one checkpoint's distance
                              # from peak — reacts every poll (~1s) instead of waiting up to 60s
-                             # for a full 1-min reversal candle to close
-PULLBACK_FRAC_STEPS = {2: 2.00, 3: 3.33}   # from checkpoint 2 onward, loosen the giveback
+                             # for a full 1-min reversal candle to close. Tightened from 1.00
+                             # (2026-08-04) — live trading felt like winners (US30 +450, NAS100
+                             # +1000) were giving back too much before the trail ever locked
+                             # anything in. Swept PULLBACK_FRAC 0.15-1.00 (steps scaled to the
+                             # same ratio) on the full 12mo S5 backtest at unchanged
+                             # CHECKPOINT_PCT=0.25: WR climbs monotonically as this tightens
+                             # (45.8%->65.8%) but NetR falls just as steadily (+248R->+145R) —
+                             # confirms tightening clips winners smaller and more often. 0.50 is
+                             # a deliberate trade-off pick, not the backtest-optimal one: NetR
+                             # +197.92R (-20% vs 1.00) and R/DD 15.64 (vs 18.39) in exchange for
+                             # WR 60.0% (vs 45.8%) — chosen for feel/consistency over max return.
+PULLBACK_FRAC_STEPS = {2: 1.00, 3: 1.665}   # from checkpoint 2 onward, loosen the giveback
                              # tolerance instead of holding it at PULLBACK_FRAC forever — a
                              # trade that's proven itself past the first checkpoint gets more
-                             # room. Scaled proportionally with the 2026-08-03 PULLBACK_FRAC
+                             # room. Scaled proportionally to the 2026-08-04 PULLBACK_FRAC=0.50
                              # change to preserve the original ratio (2x / 3.33x base).
-NY_OPEN_HOUR       = 9
+MAX_PULLBACK_GBP   = 100.0  # hard ceiling (2026-08-04): regardless of what the R-based pullback
+                             # above would otherwise allow, never let more than this much real
+                             # £ profit slip away unlocked from its peak — a bigger position
+                             # (larger lot/initial_risk) makes the R-based giveback bigger in
+                             # cash terms too, and this caps that in absolute terms. Judged live/
+                             # forward-test only — the backtest engine sizes trades in R, not
+                             # live account balance per trade, so this can't be swept there.
 NY_OPEN_MINUTE     = 30
 CANDLE_SETTLE_SECS = 1       # first attempt to read the reference candle this long after it closes
 PRESTAGE_SECS      = 75      # fetch balance/margin/margin-rates this long before the open
@@ -982,6 +998,7 @@ def _monitor_trade(
     current_sl      = initial_sl
     checkpoints_hit = 0
     peak            = entry
+    peak_pnl        = 0.0   # highest real unrealized £ P&L seen — for MAX_PULLBACK_GBP below
     fetch_fails     = 0
     start_time      = time.time()
     unrl            = 0.0   # last known real unrealized P&L — fallback when OANDA's
@@ -1083,13 +1100,20 @@ def _monitor_trade(
                 current_sl = be_target
                 notify_fn(f"Breakeven — {symbol}  SL locked @ {fmt(be_target)}  (risk-free)")
 
+        peak_pnl = max(peak_pnl, unrl)
+
         # Trail trigger: once at least one checkpoint has passed, lock it in
-        # as soon as price gives back the checkpoint-scaled fraction of one
-        # checkpoint's distance from peak.
+        # as soon as EITHER (a) price gives back the checkpoint-scaled
+        # fraction of one checkpoint's distance from peak, OR (b) real £
+        # profit has given back MAX_PULLBACK_GBP from its peak — whichever
+        # comes first. (b) is the hard ceiling: a bigger position makes (a)'s
+        # giveback bigger in cash terms too, and this caps that regardless of
+        # position size.
         if checkpoints_hit > 0:
             pullback_dist = _pullback_frac_for(checkpoints_hit) * CHECKPOINT_PCT * initial_risk
             gave_back = (peak - current) if direction == "BUY" else (current - peak)
-            if gave_back >= pullback_dist:
+            gave_back_gbp = peak_pnl - unrl
+            if gave_back >= pullback_dist or gave_back_gbp >= MAX_PULLBACK_GBP:
                 locked_r  = checkpoints_hit * CHECKPOINT_PCT
                 candidate = (
                     entry + locked_r * initial_risk + spread_buffer if direction == "BUY"
