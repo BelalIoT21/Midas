@@ -109,6 +109,7 @@ MAX_PULLBACK_GBP   = 100.0  # hard ceiling (2026-08-04): regardless of what the 
                              # cash terms too, and this caps that in absolute terms. Judged live/
                              # forward-test only — the backtest engine sizes trades in R, not
                              # live account balance per trade, so this can't be swept there.
+NY_OPEN_HOUR       = 9
 NY_OPEN_MINUTE     = 30
 CANDLE_SETTLE_SECS = 1       # first attempt to read the reference candle this long after it closes
 PRESTAGE_SECS      = 75      # fetch balance/margin/margin-rates this long before the open
