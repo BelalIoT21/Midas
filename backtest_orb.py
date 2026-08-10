@@ -31,9 +31,20 @@ bars, modelling what the live bot actually does:
     resting through the whole entry window — no wrong-side guard, no voiding
     a fill for landing before 9:30:00; whichever level the market reaches
     first is the fill, exactly like the live bot
-Exits still run on 1-min bars (trades last minutes-to-hours; the S5 detail
-only matters in the first seconds).
+  - the exit walk also uses S5 bars for as long as S5 coverage exists past
+    the fill (through the rest of the fetched entry window), THEN falls back
+    to 1-min bars once S5 data runs out. Without this, a reversal that
+    happens within the same 1-min candle as the fill is invisible to the
+    sim — exactly the failure mode of a same-minute open-spike whipsaw
+    (confirmed live 2026-08-03 and 2026-08-10: both times the fill and the
+    stop-out happened inside one 1-min bar, so the old 1-min-only exit walk
+    scored those trades as a small checkpoint win instead of the real
+    stoploss). A `--s5` config comment claimed this was already fixed
+    2026-08-03 but that version only ever lived in a throwaway scratchpad
+    script — this is the actual fix, verified against the live log for
+    2026-08-10 NAS100 (backtest now matches: stoploss, not checkpoint win).
 """
+
 from __future__ import annotations
 
 import argparse
@@ -289,15 +300,17 @@ def _find_fill(df_1m: pd.DataFrame, open_utc: datetime,
     return None
 
 
-def _simulate_exit(df_after: pd.DataFrame, direction: str, entry: float, sl: float, risk: float):
-    """Walk 1-min bars after fill: breakeven + checkpoint/pullback trail, no TP.
+def _simulate_exit(df_after: pd.DataFrame, direction: str, entry: float, sl: float, risk: float,
+                   fill_ts: datetime):
+    """Walk bars after fill (S5 where available, 1-min once S5 coverage runs
+    out — see _run_symbol): breakeven + checkpoint/pullback trail, no TP.
     Returns (pnl_r, exit_reason, minutes_held)."""
     current_sl      = sl
     peak            = entry
     checkpoints_hit = 0
     be_set          = False
 
-    for i, (ts, bar) in enumerate(df_after.iterrows()):
+    for ts, bar in df_after.iterrows():
         h, l, c = bar["high"], bar["low"], bar["close"]
 
         if direction == "BUY":
@@ -305,13 +318,13 @@ def _simulate_exit(df_after: pd.DataFrame, direction: str, entry: float, sl: flo
                 pts    = current_sl - entry
                 reason = "breakeven" if (be_set and abs(current_sl - entry) < 1e-9) else \
                          ("checkpoint_stop" if checkpoints_hit > 0 else "stoploss")
-                return pts / risk, reason, i + 1
+                return pts / risk, reason, (ts - fill_ts).total_seconds() / 60
         else:
             if h >= current_sl:
                 pts    = entry - current_sl
                 reason = "breakeven" if (be_set and abs(current_sl - entry) < 1e-9) else \
                          ("checkpoint_stop" if checkpoints_hit > 0 else "stoploss")
-                return pts / risk, reason, i + 1
+                return pts / risk, reason, (ts - fill_ts).total_seconds() / 60
 
         peak = max(peak, h) if direction == "BUY" else min(peak, l)
         real_r = ((peak - entry) if direction == "BUY" else (entry - peak)) / risk
@@ -335,10 +348,11 @@ def _simulate_exit(df_after: pd.DataFrame, direction: str, entry: float, sl: flo
 
     # Ran out of data before a stop-out — mark to the last known close.
     if len(df_after) == 0:
-        return 0.0, "no_data", 0
+        return 0.0, "no_data", 0.0
     c   = df_after.iloc[-1]["close"]
     pts = (c - entry) if direction == "BUY" else (entry - c)
-    return pts / risk, "data_end", len(df_after)
+    held_min = (df_after.index[-1] - fill_ts).total_seconds() / 60
+    return pts / risk, "data_end", held_min
 
 
 def _run_symbol(symbol: str, df_1m: pd.DataFrame, df_s5: pd.DataFrame | None = None,
@@ -365,8 +379,20 @@ def _run_symbol(symbol: str, df_1m: pd.DataFrame, df_s5: pd.DataFrame | None = N
                 direction, entry, sl, fill_ts = fill
                 risk = abs(entry - sl)
                 if risk > 0:
-                    after = df_1m[df_1m.index > fill_ts]
-                    pnl_r, reason, minutes_held = _simulate_exit(after, direction, entry, sl, risk)
+                    # S5 coverage only extends through the fetched entry
+                    # window (open_utc + ORB_WINDOW_MINUTES) — walk on that
+                    # finer resolution while it lasts (this is what actually
+                    # sees a same-minute reversal after the fill), then
+                    # continue on 1-min bars for the rest of the trade.
+                    window_end = open_utc + timedelta(minutes=ORB_WINDOW_MINUTES)
+                    if df_s5 is not None and not df_s5.empty:
+                        s5_tail = df_s5[(df_s5.index > fill_ts) & (df_s5.index < window_end)]
+                        s5_tail = s5_tail[["open", "high", "low", "close"]]
+                    else:
+                        s5_tail = pd.DataFrame(columns=["open", "high", "low", "close"])
+                    onemin_tail = df_1m[df_1m.index >= window_end][["open", "high", "low", "close"]]
+                    after = pd.concat([s5_tail, onemin_tail]).sort_index()
+                    pnl_r, reason, minutes_held = _simulate_exit(after, direction, entry, sl, risk, fill_ts)
                     pnl_r -= spread_cost / risk   # round-trip spread, in R
                     exit_price = entry + pnl_r * risk if direction == "BUY" else entry - pnl_r * risk
                     trades.append(OrbTrade(

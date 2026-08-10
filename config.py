@@ -125,10 +125,30 @@ ORB_BUFFER_POINTS   = float(os.getenv("ORB_BUFFER_POINTS",   "3.0"))   # fallbac
 #     the signal is weaker and US30 had no live issue, so left unchanged.
 # Re-run a sweep with the S5-resolution exit sim (not the plain 1-min one)
 # before changing these again off a single day's result.
+# Re-tuned 2026-08-10: the "S5-resolution exit sim" note above was aspirational
+# — backtest_orb.py's exit walk was still 1-min-only (`_simulate_exit` only
+# ever received `df_1m[df_1m.index > fill_ts]`), so it was structurally blind
+# to any reversal inside the fill's own 1-min candle, exactly what happened
+# live on 2026-08-03 and again 2026-08-10 (NAS100 both times: filled, then
+# stopped out within the same minute). Fixed the exit walk to actually walk
+# S5 bars through the rest of the entry window before falling back to 1-min
+# (verified against the live log: backtest now reproduces the 08-10 NAS100
+# stoploss instead of scoring it a checkpoint win). Every buffer/trail number
+# tuned before this date was fit against the blind sim and is unreliable.
+# Re-swept on the corrected engine, full year (2025-08-10 to 2026-08-09,
+# 720 trades): current buffers -> NetR +38.96R, MaxDD 44.6%, XAU/USD a net
+# LOSER (-3.51R). Per-symbol sweep + joint coordinate-descent refinement
+# (buffers re-checked together with the new PULLBACK_FRAC, see
+# mt4/scalp_trader.py) converged on XAU 10.0 / NAS100 7.0 / US30 35.0 ->
+# NetR +151.69R, MaxDD 21.5%, NetR/DD 0.87->7.04, every symbol individually
+# improved (XAU -3.51R->+25.80R, NAS100 +13.88R->+58.98R, US30
+# +28.59R->+66.92R). WR drops 69%->60% (more small losses, materially bigger
+# wins) — expect it to feel choppier day-to-day despite the better
+# risk-adjusted return. Re-verify against live results before tuning further.
 ORB_BUFFER_BY_SYMBOL = {
-    "XAU/USD": float(os.getenv("ORB_BUFFER_XAU",  "6.0")),
-    "NAS100":  float(os.getenv("ORB_BUFFER_NAS",  "16.0")),
-    "US30":    float(os.getenv("ORB_BUFFER_US30", "25.0")),
+    "XAU/USD": float(os.getenv("ORB_BUFFER_XAU",  "10.0")),
+    "NAS100":  float(os.getenv("ORB_BUFFER_NAS",  "7.0")),
+    "US30":    float(os.getenv("ORB_BUFFER_US30", "35.0")),
 }
 ORB_WINDOW_MINUTES  = int(os.getenv("ORB_WINDOW_MINUTES",    "15"))   # cancel unfilled stop orders after this long
 ORB_MAX_SPREAD_FRAC = float(os.getenv("ORB_MAX_SPREAD_FRAC", "0.25"))  # skip symbol if spread > this fraction of bracket width at the open

@@ -83,24 +83,35 @@ BREAKEVEN_PCT      = 0.25   # move SL to entry (zero risk) once real R reaches t
                              # CHECKPOINT_PCT (0.15-0.30, all identical) clears +266.81R, WR
                              # 57.5%, and cuts scratch-at-breakeven exits from 21 to 13 — this
                              # is the actual mechanism at work, not a specific magic number.
-PULLBACK_FRAC      = 0.50   # trail trigger at checkpoint 1: lock the last-passed checkpoint
+PULLBACK_FRAC      = 0.80   # trail trigger at checkpoint 1: lock the last-passed checkpoint
                              # once price gives back this fraction of one checkpoint's distance
                              # from peak — reacts every poll (~1s) instead of waiting up to 60s
-                             # for a full 1-min reversal candle to close. Tightened from 1.00
-                             # (2026-08-04) — live trading felt like winners (US30 +450, NAS100
-                             # +1000) were giving back too much before the trail ever locked
-                             # anything in. Swept PULLBACK_FRAC 0.15-1.00 (steps scaled to the
-                             # same ratio) on the full 12mo S5 backtest at unchanged
-                             # CHECKPOINT_PCT=0.25: WR climbs monotonically as this tightens
-                             # (45.8%->65.8%) but NetR falls just as steadily (+248R->+145R) —
-                             # confirms tightening clips winners smaller and more often. 0.50 is
-                             # a deliberate trade-off pick, not the backtest-optimal one: NetR
-                             # +197.92R (-20% vs 1.00) and R/DD 15.64 (vs 18.39) in exchange for
-                             # WR 60.0% (vs 45.8%) — chosen for feel/consistency over max return.
-PULLBACK_FRAC_STEPS = {2: 1.00, 3: 1.665}   # from checkpoint 2 onward, loosen the giveback
+                             # for a full 1-min reversal candle to close.
+                             # Widened from 0.50 (2026-08-10) — the 2026-08-04 sweep that picked
+                             # 0.50 ran on backtest_orb.py's exit walk, which was 1-min-bar-only
+                             # (`_simulate_exit` only ever saw `df_1m[df_1m.index > fill_ts]`) and
+                             # so was structurally blind to any reversal inside the fill's own
+                             # 1-min candle — exactly the live failure mode hit twice (2026-08-03,
+                             # 2026-08-10, both NAS100: filled and stopped out within the same
+                             # minute). Fixed the exit walk to actually replay S5 bars through the
+                             # rest of the entry window before falling back to 1-min (verified: the
+                             # corrected sim now reproduces the 08-10 NAS100 stoploss instead of
+                             # scoring it a checkpoint win) — which means every PULLBACK_FRAC
+                             # conclusion drawn before this date was fit against a sim that
+                             # couldn't see same-candle reversals at all. Re-swept 0.30-2.00 on the
+                             # corrected engine (full year, 2025-08-10 to 2026-08-09): the tighten-
+                             # vs-loosen relationship flips — NetR/DD peaks at 0.80 (+98.46R,
+                             # MaxDD 22.8%, ratio 4.33) vs 0.50's (+38.96R, MaxDD 44.6%, ratio
+                             # 0.87), and every symbol individually improves. Re-confirmed jointly
+                             # with the 2026-08-10 ORB_BUFFER_BY_SYMBOL retune (config.py) via
+                             # coordinate-descent refinement: NetR +151.69R, MaxDD 21.5%, NetR/DD
+                             # 7.04. WR drops 69%->60% (more small losses, bigger wins) — expect
+                             # it to feel choppier day-to-day despite the better risk-adjusted
+                             # return. Re-verify against live results before tuning further.
+PULLBACK_FRAC_STEPS = {2: 1.60, 3: 2.66}   # from checkpoint 2 onward, loosen the giveback
                              # tolerance instead of holding it at PULLBACK_FRAC forever — a
                              # trade that's proven itself past the first checkpoint gets more
-                             # room. Scaled proportionally to the 2026-08-04 PULLBACK_FRAC=0.50
+                             # room. Scaled proportionally to the 2026-08-10 PULLBACK_FRAC=0.80
                              # change to preserve the original ratio (2x / 3.33x base).
 MAX_PULLBACK_GBP   = 100.0  # hard ceiling (2026-08-04): regardless of what the R-based pullback
                              # above would otherwise allow, never let more than this much real
