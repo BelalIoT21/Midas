@@ -145,9 +145,11 @@ ORB_BUFFER_POINTS   = float(os.getenv("ORB_BUFFER_POINTS",   "3.0"))   # fallbac
 # +28.59R->+66.92R). WR drops 69%->60% (more small losses, materially bigger
 # wins) — expect it to feel choppier day-to-day despite the better
 # risk-adjusted return. Re-verify against live results before tuning further.
+# XAU 10.0->4.0 / NAS100 7.0->9.0 2026-08-12 (user call, not backtested per
+# user request — re-verify against live results before tuning further).
 ORB_BUFFER_BY_SYMBOL = {
-    "XAU/USD": float(os.getenv("ORB_BUFFER_XAU",  "10.0")),
-    "NAS100":  float(os.getenv("ORB_BUFFER_NAS",  "7.0")),
+    "XAU/USD": float(os.getenv("ORB_BUFFER_XAU",  "4.0")),
+    "NAS100":  float(os.getenv("ORB_BUFFER_NAS",  "9.0")),
     "US30":    float(os.getenv("ORB_BUFFER_US30", "35.0")),
 }
 ORB_WINDOW_MINUTES  = int(os.getenv("ORB_WINDOW_MINUTES",    "15"))   # cancel unfilled stop orders after this long
