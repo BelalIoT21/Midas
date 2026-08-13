@@ -78,8 +78,15 @@ def main() -> None:
         keepalive_accounts([a["metaapi_account_id"] for a in get_oanda_accounts()
                             if a.get("metaapi_account_id")])
 
+    def _run_auto_tuner():
+        from mt4.auto_tuner import run_daily_tuning
+        run_daily_tuning(notify_fn=send_text)
+
     scheduler = BackgroundScheduler(timezone="UTC")
     scheduler.add_job(_keepalive, "interval", minutes=10, id="keepalive")
+    # 22:15 UTC — well after the NY cash session (21:00 UTC / 20:00 during
+    # EDT) so today's ORB trade has closed and counts in the tuner's data.
+    scheduler.add_job(_run_auto_tuner, "cron", hour=22, minute=15, id="auto_tuner")
     scheduler.start()
 
     app = build_app()

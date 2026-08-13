@@ -145,12 +145,18 @@ ORB_BUFFER_POINTS   = float(os.getenv("ORB_BUFFER_POINTS",   "3.0"))   # fallbac
 # +28.59R->+66.92R). WR drops 69%->60% (more small losses, materially bigger
 # wins) — expect it to feel choppier day-to-day despite the better
 # risk-adjusted return. Re-verify against live results before tuning further.
-# XAU 10.0->4.0 / NAS100 7.0->9.0 2026-08-12 (user call, not backtested per
-# user request — re-verify against live results before tuning further).
+# XAU 10.0->4.0 / NAS100 7.0->9.0 2026-08-12, US30 35.0->40.0->37.0 2026-08-13
+# (user calls, not backtested per user request).
+# 2026-08-13: these values stopped being what actually trades — they're now
+# only the seed defaults mt4/tuned_params.py falls back to the first time a
+# symbol has no saved state (data/tuned_params.json). The live trader and
+# mt4/auto_tuner.py's daily walk-forward search both read/write that file,
+# not this dict — changing a number here has no effect on a symbol that's
+# already been seeded. See mt4/auto_tuner.py.
 ORB_BUFFER_BY_SYMBOL = {
     "XAU/USD": float(os.getenv("ORB_BUFFER_XAU",  "4.0")),
     "NAS100":  float(os.getenv("ORB_BUFFER_NAS",  "9.0")),
-    "US30":    float(os.getenv("ORB_BUFFER_US30", "35.0")),
+    "US30":    float(os.getenv("ORB_BUFFER_US30", "37.0")),
 }
 ORB_WINDOW_MINUTES  = int(os.getenv("ORB_WINDOW_MINUTES",    "15"))   # cancel unfilled stop orders after this long
 ORB_MAX_SPREAD_FRAC = float(os.getenv("ORB_MAX_SPREAD_FRAC", "0.25"))  # skip symbol if spread > this fraction of bracket width at the open

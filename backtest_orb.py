@@ -61,11 +61,9 @@ load_dotenv()
 sys.path.insert(0, str(Path(__file__).parent))
 
 from data.oanda_candles import fetch_historical_range
-from mt4.scalp_trader import SYMBOLS, BREAKEVEN_PCT, CHECKPOINT_PCT, PLACE_LEAD_SECS, _pullback_frac_for
-from config import (
-    ORB_RISK_PCT, ORB_BUFFER_POINTS, ORB_BUFFER_BY_SYMBOL, ORB_WINDOW_MINUTES,
-    ORB_SKIP_NFP, ORB_SKIP_DATES,
-)
+from mt4.scalp_trader import SYMBOLS, BREAKEVEN_PCT, CHECKPOINT_PCT, PULLBACK_FRAC, PLACE_LEAD_SECS, _pullback_frac_for
+from mt4.tuned_params import get as get_tuned_params
+from config import ORB_RISK_PCT, ORB_WINDOW_MINUTES, ORB_SKIP_NFP, ORB_SKIP_DATES
 
 UTC   = timezone.utc
 NY_TZ = ZoneInfo("America/New_York")
@@ -91,7 +89,7 @@ SPREAD_COST = {
 
 
 def _buffer_for(symbol: str) -> float:
-    return ORB_BUFFER_BY_SYMBOL.get(symbol, ORB_BUFFER_POINTS)
+    return get_tuned_params(symbol)["buffer"]
 
 
 def _is_skip_day(d: date) -> bool:
@@ -201,7 +199,7 @@ def _build_s5_data(symbol: str, start_dt: datetime, end_dt: datetime,
 
 
 def _find_fill_s5(df_1m: pd.DataFrame, df_s5: pd.DataFrame, open_utc: datetime,
-                  buffer: float = ORB_BUFFER_POINTS):
+                  buffer: float):
     """S5-resolution fill search modelling live placement latency + guard.
     Returns (direction, entry, initial_sl, fill_ts) or None."""
     # Reference candle moved back a minute (2026-07-27, mirrors the live
@@ -264,7 +262,7 @@ def _find_fill_s5(df_1m: pd.DataFrame, df_s5: pd.DataFrame, open_utc: datetime,
 
 
 def _find_fill(df_1m: pd.DataFrame, open_utc: datetime,
-               buffer: float = ORB_BUFFER_POINTS):
+               buffer: float):
     """Returns (direction, entry, initial_sl, fill_ts) or None if no fill / no data."""
     # Mirrors the live bot's reference candle (2026-07-27): the one before
     # the bell's own candle, not the one that closes exactly at the open.
@@ -301,9 +299,12 @@ def _find_fill(df_1m: pd.DataFrame, open_utc: datetime,
 
 
 def _simulate_exit(df_after: pd.DataFrame, direction: str, entry: float, sl: float, risk: float,
-                   fill_ts: datetime):
+                   fill_ts: datetime, checkpoint_pct: float = CHECKPOINT_PCT,
+                   breakeven_pct: float = BREAKEVEN_PCT, pullback_frac: float = PULLBACK_FRAC):
     """Walk bars after fill (S5 where available, 1-min once S5 coverage runs
     out — see _run_symbol): breakeven + checkpoint/pullback trail, no TP.
+    checkpoint_pct/breakeven_pct/pullback_frac default to the shared
+    constants but are normally passed in per-symbol from tuned_params.
     Returns (pnl_r, exit_reason, minutes_held)."""
     current_sl      = sl
     peak            = entry
@@ -329,17 +330,17 @@ def _simulate_exit(df_after: pd.DataFrame, direction: str, entry: float, sl: flo
         peak = max(peak, h) if direction == "BUY" else min(peak, l)
         real_r = ((peak - entry) if direction == "BUY" else (entry - peak)) / risk
 
-        if not be_set and real_r >= BREAKEVEN_PCT:
+        if not be_set and real_r >= breakeven_pct:
             current_sl = entry
             be_set = True
 
-        checkpoints_hit = max(checkpoints_hit, int(real_r / CHECKPOINT_PCT))
+        checkpoints_hit = max(checkpoints_hit, int(real_r / checkpoint_pct))
 
         if checkpoints_hit > 0:
-            pullback_dist = _pullback_frac_for(checkpoints_hit) * CHECKPOINT_PCT * risk
+            pullback_dist = _pullback_frac_for(checkpoints_hit, pullback_frac) * checkpoint_pct * risk
             gave_back = (peak - c) if direction == "BUY" else (c - peak)
             if gave_back >= pullback_dist:
-                locked_r  = checkpoints_hit * CHECKPOINT_PCT
+                locked_r  = checkpoints_hit * checkpoint_pct
                 candidate = entry + locked_r * risk if direction == "BUY" else entry - locked_r * risk
                 better = (direction == "BUY" and candidate > current_sl) or \
                          (direction == "SELL" and candidate < current_sl)
@@ -356,11 +357,20 @@ def _simulate_exit(df_after: pd.DataFrame, direction: str, entry: float, sl: flo
 
 
 def _run_symbol(symbol: str, df_1m: pd.DataFrame, df_s5: pd.DataFrame | None = None,
-                buffer: float | None = None, charge_spread: bool = True) -> list[OrbTrade]:
+                buffer: float | None = None, checkpoint_pct: float | None = None,
+                breakeven_pct: float | None = None, pullback_frac: float | None = None,
+                charge_spread: bool = True) -> list[OrbTrade]:
+    """Any of buffer/checkpoint_pct/breakeven_pct/pullback_frac left as None
+    defaults to that symbol's current live value (mt4/tuned_params.py) —
+    pass explicit values to test a candidate without touching live state."""
     is_index = symbol in ("NAS100", "US30")
     fmt = (lambda v: f"{v:,.1f}") if is_index else (lambda v: f"{v:,.2f}")
 
-    buf = _buffer_for(symbol) if buffer is None else buffer
+    tp  = get_tuned_params(symbol)
+    buf = tp["buffer"]         if buffer         is None else buffer
+    chk = tp["checkpoint_pct"] if checkpoint_pct  is None else checkpoint_pct
+    bep = tp["breakeven_pct"]  if breakeven_pct   is None else breakeven_pct
+    pbk = tp["pullback_frac"]  if pullback_frac   is None else pullback_frac
     spread_cost = SPREAD_COST.get(symbol, 0.0) if charge_spread else 0.0
 
     start_day = df_1m.index.min().date()
@@ -392,7 +402,10 @@ def _run_symbol(symbol: str, df_1m: pd.DataFrame, df_s5: pd.DataFrame | None = N
                         s5_tail = pd.DataFrame(columns=["open", "high", "low", "close"])
                     onemin_tail = df_1m[df_1m.index >= window_end][["open", "high", "low", "close"]]
                     after = pd.concat([s5_tail, onemin_tail]).sort_index()
-                    pnl_r, reason, minutes_held = _simulate_exit(after, direction, entry, sl, risk, fill_ts)
+                    pnl_r, reason, minutes_held = _simulate_exit(
+                        after, direction, entry, sl, risk, fill_ts,
+                        checkpoint_pct=chk, breakeven_pct=bep, pullback_frac=pbk,
+                    )
                     pnl_r -= spread_cost / risk   # round-trip spread, in R
                     exit_price = entry + pnl_r * risk if direction == "BUY" else entry - pnl_r * risk
                     trades.append(OrbTrade(

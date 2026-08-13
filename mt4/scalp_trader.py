@@ -39,9 +39,8 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 
 from config import (
-    DATA_DIR, ORB_RISK_PCT, ORB_BUFFER_POINTS, ORB_BUFFER_BY_SYMBOL,
-    ORB_WINDOW_MINUTES, ORB_MAX_SPREAD_FRAC, ORB_DAILY_MAX_LOSS_R,
-    ORB_SKIP_NFP, ORB_SKIP_DATES,
+    DATA_DIR, ORB_RISK_PCT, ORB_WINDOW_MINUTES, ORB_MAX_SPREAD_FRAC,
+    ORB_DAILY_MAX_LOSS_R, ORB_SKIP_NFP, ORB_SKIP_DATES,
 )
 
 logger = logging.getLogger(__name__)
@@ -51,6 +50,12 @@ NY_TZ = ZoneInfo("America/New_York")
 
 # ── Strategy constants ─────────────────────────────────────────────────────────
 POLL_SECS          = 1      # scan / trail interval in seconds
+# CHECKPOINT_PCT/BREAKEVEN_PCT/PULLBACK_FRAC below stopped being what actually
+# trades 2026-08-13 — they're now only the seed defaults mt4/tuned_params.py
+# falls back to the first time a symbol has no saved state. The live trader
+# reads per-symbol values from tuned_params.get(symbol) instead, which
+# mt4/auto_tuner.py adjusts daily. The history below (why these numbers were
+# picked) still applies as the starting point every symbol was seeded from.
 # CHECKPOINT_PCT/PULLBACK_FRAC widened 2026-08-03: direct inspection of the live
 # trade log showed 68% of all XAU winners were closing at just 0.15-0.2R (the
 # old CHECKPOINT_PCT) — the trail was locking in on the first tiny pullback
@@ -679,7 +684,11 @@ def _main_loop(
                 o_low  = float(match["low"].iloc[0])
                 logger.info(f"[orb] {symbol} — opening range {o_low}-{o_high}, balance={balance}")
 
-                buffer      = ORB_BUFFER_BY_SYMBOL.get(symbol, ORB_BUFFER_POINTS)
+                # Live per-symbol buffer/trail params — see mt4/tuned_params.py.
+                # mt4/auto_tuner.py adjusts these day to day; this always reads
+                # whatever's current, no restart needed.
+                from mt4.tuned_params import get as get_tuned_params
+                buffer = get_tuned_params(symbol)["buffer"]
                 # These are the range-anchored levels, used only to size the
                 # spread guard below (bracket_width) before price is checked.
                 # Final buy_price/sell_price get re-anchored to current price
@@ -967,13 +976,19 @@ def _spawn_monitor(
 
 # ── Trade monitor ──────────────────────────────────────────────────────────────
 
-def _pullback_frac_for(checkpoints_hit: int) -> float:
+def _pullback_frac_for(checkpoints_hit: int, pullback_frac: float = PULLBACK_FRAC) -> float:
     """Giveback tolerance for the checkpoint trail, as a fraction of one
     checkpoint's distance. Shared by live trading and the backtest so the two
-    can never drift apart."""
+    can never drift apart. pullback_frac is per-symbol (mt4/tuned_params.py)
+    — this scales the same checkpoint-2/3 ratios (2.0x/3.325x, preserved
+    from the original 1.60/0.80 and 2.66/0.80 values) around whatever base
+    value is currently live for that symbol."""
+    from mt4.tuned_params import PULLBACK_STEP_RATIOS
     if checkpoints_hit >= 3:
-        return PULLBACK_FRAC_STEPS[3]
-    return PULLBACK_FRAC_STEPS.get(checkpoints_hit, PULLBACK_FRAC)
+        return pullback_frac * PULLBACK_STEP_RATIOS[3]
+    if checkpoints_hit == 2:
+        return pullback_frac * PULLBACK_STEP_RATIOS[2]
+    return pullback_frac
 
 
 def _monitor_trade(
@@ -1005,6 +1020,15 @@ def _monitor_trade(
         fetch_open_trades, fetch_mid_price, fetch_spread,
         close_trade, get_trade_pnl, get_trade_close_price, update_trade_sl,
     )
+    from mt4.tuned_params import get as get_tuned_params
+
+    # Fetched once at trade start, not re-read per poll — a trade's own exit
+    # rules shouldn't shift mid-flight if the tuner updates the symbol's
+    # params for tomorrow's trade while this one's still open.
+    params         = get_tuned_params(symbol)
+    checkpoint_pct = params["checkpoint_pct"]
+    breakeven_pct  = params["breakeven_pct"]
+    pullback_frac  = params["pullback_frac"]
 
     initial_risk    = abs(entry - initial_sl)
     current_sl      = initial_sl
@@ -1098,15 +1122,15 @@ def _monitor_trade(
         # spread-inclusive P&L), not off mid price.
         r_per_unit_risk = initial_risk * lot * 100
         real_r = (unrl / r_per_unit_risk) if r_per_unit_risk else 0.0
-        checkpoints_hit = max(checkpoints_hit, int(real_r / CHECKPOINT_PCT))
+        checkpoints_hit = max(checkpoints_hit, int(real_r / checkpoint_pct))
 
         # Fast breakeven — move SL to entry the moment real profit reaches
-        # BREAKEVEN_PCT, without waiting for a full checkpoint or a reversal
+        # breakeven_pct, without waiting for a full checkpoint or a reversal
         # signal.
         be_target = entry + spread_buffer if direction == "BUY" else entry - spread_buffer
         at_breakeven = (direction == "BUY" and current_sl >= be_target) or \
                        (direction == "SELL" and current_sl <= be_target)
-        if not at_breakeven and real_r >= BREAKEVEN_PCT:
+        if not at_breakeven and real_r >= breakeven_pct:
             if update_trade_sl(trade_id, acct_id, api_key, env_flag,
                                new_sl=be_target, instrument=oanda_instr):
                 current_sl = be_target
@@ -1122,11 +1146,11 @@ def _monitor_trade(
         # giveback bigger in cash terms too, and this caps that regardless of
         # position size.
         if checkpoints_hit > 0:
-            pullback_dist = _pullback_frac_for(checkpoints_hit) * CHECKPOINT_PCT * initial_risk
+            pullback_dist = _pullback_frac_for(checkpoints_hit, pullback_frac) * checkpoint_pct * initial_risk
             gave_back = (peak - current) if direction == "BUY" else (current - peak)
             gave_back_gbp = peak_pnl - unrl
             if gave_back >= pullback_dist or gave_back_gbp >= MAX_PULLBACK_GBP:
-                locked_r  = checkpoints_hit * CHECKPOINT_PCT
+                locked_r  = checkpoints_hit * checkpoint_pct
                 candidate = (
                     entry + locked_r * initial_risk + spread_buffer if direction == "BUY"
                     else entry - locked_r * initial_risk - spread_buffer

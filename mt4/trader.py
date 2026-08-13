@@ -733,13 +733,18 @@ def get_trade_pnl(
     account_id: str,
     api_key: str,
     env_flag: str = "",
-    retries: int = 4,
+    retries: int = 8,
 ) -> float | None:
     """Return unrealized P&L for a single trade, or None on error.
     Retries with a short backoff — OANDA can take a moment after a trade
     closes before it's queryable by ID (read-after-write lag), and a caller
     treating a single failed lookup as "P&L unknown" risks reporting a real
-    loss as zero instead."""
+    loss as zero instead.
+    retries=8 (was 4) — 2026-08-13: 4 retries (~3s span) too often gave up
+    before OANDA's realizedPL settled, especially on fast SL-hit closes,
+    so the caller fell back to a stale pre-close unrealized_pl estimate
+    that doesn't account for stop-loss slippage. That estimate was off by
+    £11-96 across three trades on 2026-08-13's fake-out cluster."""
     if env_flag == "live":
         base = "https://api-fxtrade.oanda.com"
     elif env_flag == "practice":
