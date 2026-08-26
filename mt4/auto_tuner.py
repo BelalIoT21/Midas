@@ -131,7 +131,10 @@ def _split_by_day(trades, holdout_cutoff: str):
     return fit, holdout
 
 
-def _tune_symbol(bo, symbol: str, df_1m, df_s5, holdout_cutoff: str, notify_fn) -> None:
+def _tune_symbol(bo, symbol: str, df_1m, df_s5, holdout_cutoff: str) -> str:
+    """Evaluate one symbol's candidates and return a one-line summary of the
+    outcome (applied change, or why not) — always, not just on a change, so
+    the caller can report every symbol's finding at the end of the run."""
     from mt4 import tuned_params
 
     current = tuned_params.get(symbol)
@@ -158,7 +161,7 @@ def _tune_symbol(bo, symbol: str, df_1m, df_s5, holdout_cutoff: str, notify_fn) 
         note = f"insufficient data (fit_n={cur_res['fit_n']}, holdout_n={cur_res['holdout_n']})"
         logger.info(f"[auto_tuner] {symbol}: {note}, skipping")
         _log_tune(symbol, False, current, current, cur_res, cur_res, note)
-        return
+        return f"{symbol}: no change — {note}"
 
     best_key = max(evaluated, key=lambda k: evaluated[k]["fit_r"])
     best = evaluated[best_key]
@@ -167,7 +170,10 @@ def _tune_symbol(bo, symbol: str, df_1m, df_s5, holdout_cutoff: str, notify_fn) 
         note = "current params already best on fit window"
         logger.info(f"[auto_tuner] {symbol}: {note}")
         _log_tune(symbol, False, current, current, cur_res, cur_res, note)
-        return
+        return (
+            f"{symbol}: no change — current {_fmt_params(current)} already best "
+            f"(fit {cur_res['fit_r']:+.2f}R/{cur_res['fit_n']}, holdout {cur_res['holdout_r']:+.2f}R/{cur_res['holdout_n']})"
+        )
 
     beats_fit     = best["fit_r"]     >= cur_res["fit_r"]     + MIN_FIT_MARGIN_R
     beats_holdout = best["holdout_r"] >= cur_res["holdout_r"] + MIN_HOLDOUT_MARGIN_R
@@ -180,7 +186,9 @@ def _tune_symbol(bo, symbol: str, df_1m, df_s5, holdout_cutoff: str, notify_fn) 
         )
         logger.info(f"[auto_tuner] {symbol}: {note}")
         _log_tune(symbol, False, current, best["params"], cur_res, best, note)
-        return
+        return (
+            f"{symbol}: no change — best candidate {_fmt_params(best['params'])} {note}"
+        )
 
     tuned_params.update(
         symbol,
@@ -190,17 +198,19 @@ def _tune_symbol(bo, symbol: str, df_1m, df_s5, holdout_cutoff: str, notify_fn) 
     )
     note = "applied - cleared walk-forward gate on both fit and holdout"
     _log_tune(symbol, True, current, best["params"], cur_res, best, note)
-    notify_fn(
-        f"\U0001f527 Auto-tuner — {symbol}\n"
-        f"{_fmt_params(current)}\n→ {_fmt_params(best['params'])}\n"
-        f"Fit: {cur_res['fit_r']:+.2f}R -> {best['fit_r']:+.2f}R  ({cur_res['fit_n']} trades)\n"
+    logger.info(f"[auto_tuner] {symbol}: applied {best['params']}")
+    return (
+        f"{symbol}: ADJUSTED — {_fmt_params(current)} → {_fmt_params(best['params'])}\n"
+        f"    Fit: {cur_res['fit_r']:+.2f}R -> {best['fit_r']:+.2f}R  ({cur_res['fit_n']} trades)  "
         f"Holdout: {cur_res['holdout_r']:+.2f}R -> {best['holdout_r']:+.2f}R  ({cur_res['holdout_n']} trades)"
     )
-    logger.info(f"[auto_tuner] {symbol}: applied {best['params']}")
 
 
 def run_daily_tuning(notify_fn=None) -> None:
-    """Entry point — call once/day from main.py's scheduler."""
+    """Entry point — call once/day from main.py's scheduler. Always sends one
+    consolidated Telegram message covering every symbol's evaluation, even on
+    a day where nothing changes — so a "no change" day is reported instead of
+    silent."""
     import os
     import backtest_orb as bo
     from data.oanda_candles import fetch_historical_range
@@ -212,7 +222,18 @@ def run_daily_tuning(notify_fn=None) -> None:
     api_key  = os.getenv("OANDA_API_KEY", "")
     env_flag = "live" if os.getenv("OANDA_PRACTICE", "true").lower() == "false" else "practice"
     if not api_key:
-        logger.warning("[auto_tuner] no OANDA_API_KEY set, skipping today's run")
+        # No global env key — most deployments run entirely on a per-user
+        # account linked via /connect (db.store.oanda_accounts), which never
+        # touches OANDA_API_KEY. Fall back to whichever linked account's
+        # stored credentials we can find rather than skipping the run.
+        from db.store import get_oanda_accounts
+        accounts = [a for a in get_oanda_accounts() if a.get("password")]
+        if accounts:
+            api_key  = accounts[0]["password"]
+            env_flag = accounts[0]["server"] or env_flag
+    if not api_key:
+        logger.warning("[auto_tuner] no OANDA_API_KEY set and no linked account found, skipping today's run")
+        notify_fn("\U0001f527 Auto-tuner — skipped today (no OANDA_API_KEY set)")
         return
 
     end_dt   = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -223,13 +244,16 @@ def run_daily_tuning(notify_fn=None) -> None:
 
     logger.info(f"[auto_tuner] run starting: fit={start_dt.date()}..{holdout_cutoff}, holdout={holdout_cutoff}..{end_dt.date()}")
 
+    summaries = []
     for sym_cfg in SYMBOLS:
         symbol = sym_cfg["symbol"]
         try:
             df_1m = fetch_historical_range("1min", start_dt, end_dt, symbol, api_key, env_flag)
             df_s5 = bo._build_s5_data(symbol, start_dt, end_dt, api_key, env_flag, cache_dir)
-            _tune_symbol(bo, symbol, df_1m, df_s5, holdout_cutoff, notify_fn)
+            summaries.append(_tune_symbol(bo, symbol, df_1m, df_s5, holdout_cutoff))
         except Exception as e:
             logger.exception(f"[auto_tuner] {symbol}: run failed: {e!r}")
+            summaries.append(f"{symbol}: run FAILED — {e!r}")
 
+    notify_fn("\U0001f527 Auto-tuner — daily findings\n" + "\n".join(summaries))
     logger.info("[auto_tuner] run complete")

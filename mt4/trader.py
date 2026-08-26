@@ -733,18 +733,27 @@ def get_trade_pnl(
     account_id: str,
     api_key: str,
     env_flag: str = "",
-    retries: int = 8,
+    retries: int = 30,
+    require_settled: bool = True,
 ) -> float | None:
-    """Return unrealized P&L for a single trade, or None on error.
+    """Return P&L for a single trade, or None on error.
     Retries with a short backoff — OANDA can take a moment after a trade
     closes before it's queryable by ID (read-after-write lag), and a caller
     treating a single failed lookup as "P&L unknown" risks reporting a real
     loss as zero instead.
-    retries=8 (was 4) — 2026-08-13: 4 retries (~3s span) too often gave up
-    before OANDA's realizedPL settled, especially on fast SL-hit closes,
-    so the caller fell back to a stale pre-close unrealized_pl estimate
-    that doesn't account for stop-loss slippage. That estimate was off by
-    £11-96 across three trades on 2026-08-13's fake-out cluster."""
+    retries=30 (was 8) — 2026-08-26: the caller (mt4/scalp_trader.py) runs
+    this per-trade in its own thread with no time limit on close handling,
+    so it's cheaper to keep waiting for OANDA's settled realizedPL than to
+    report a fast, possibly-wrong estimate. 8 retries (~14s span) still
+    regularly gave up before settlement on fast SL-hit closes, forcing
+    every close notification through the "(estimated)" fallback path even
+    though the real number was only ~30-90s away. 30 retries with a backoff
+    capped at 5s spans ~100s worst case.
+    require_settled=True — a 200 response with state != CLOSED means OANDA
+    hasn't finished settling the close yet; treat that as "not ready" and
+    keep retrying instead of returning the pre-close unrealizedPL as if it
+    were final (a caller wants realizedPL, the actual fill including
+    slippage, not a stale unrealized snapshot from before the close)."""
     if env_flag == "live":
         base = "https://api-fxtrade.oanda.com"
     elif env_flag == "practice":
@@ -763,11 +772,12 @@ def get_trade_pnl(
                 state = trade.get("state", "")
                 if state == "CLOSED":
                     return float(trade.get("realizedPL") or 0)
-                return float(trade.get("unrealizedPL") or 0)
+                if not require_settled:
+                    return float(trade.get("unrealizedPL") or 0)
         except Exception:
             pass
         if attempt < retries - 1:
-            time.sleep(0.5 * (attempt + 1))
+            time.sleep(min(0.5 * (attempt + 1), 5.0))
     return None
 
 

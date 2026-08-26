@@ -35,6 +35,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Optional
 from zoneinfo import ZoneInfo
 
@@ -159,6 +160,14 @@ _EMERGENCY_R_MULT  = 3.0    # scale the threshold to N x the trade's own intende
                              # gap past the stop, monitoring stalled) instead of firing on
                              # ordinary price noise once position size scales with balance
 
+PNL_CORRECTION_DELAY_SECS = 90    # how long to wait before re-checking an estimated P&L
+                                   # against OANDA's settled realizedPL. get_trade_pnl already
+                                   # waits up to ~100s for the settled figure before the caller
+                                   # ever falls back to an estimate (2026-08-26), so this only
+                                   # fires in the rare case OANDA is still unsettled after that —
+                                   # a final safety net, not the primary path to the real number
+PNL_CORRECTION_TOLERANCE_GBP = 0.05  # ignore differences smaller than this (rounding noise)
+
 SYMBOLS = [
     {"symbol": "XAU/USD", "oanda": "XAU_USD"},
     {"symbol": "NAS100",  "oanda": "NAS100_USD"},
@@ -245,6 +254,42 @@ def _log_close(row_id: int, pnl: float, reason: str) -> None:
             UPDATE scalp_trades SET close_time=?, final_pnl=?, exit_reason=?
              WHERE id=?
         """, (time.time(), pnl, reason, row_id))
+
+
+def _schedule_pnl_correction(
+    log_id:      int,
+    trade_id:    str,
+    symbol:      str,
+    direction:   str,
+    reported_pnl: float,
+    acct_id:     str,
+    api_key:     str,
+    env_flag:    str,
+    notify_fn,
+) -> None:
+    """
+    Re-check an estimated close P&L once OANDA has had more time to settle
+    realizedPL, and correct the record + notify if it turns out different.
+    Runs in its own daemon thread so it never blocks the trade loop moving
+    on to the next symbol.
+    """
+    from mt4.trader import get_trade_pnl
+
+    def _worker() -> None:
+        time.sleep(PNL_CORRECTION_DELAY_SECS)
+        real_pnl = get_trade_pnl(trade_id, acct_id, api_key, env_flag)
+        if real_pnl is None:
+            logger.warning(f"[scalp] {symbol} P&L correction check: still no realizedPL from OANDA")
+            return
+        if abs(real_pnl - reported_pnl) < PNL_CORRECTION_TOLERANCE_GBP:
+            return
+        _log_close(log_id, real_pnl, "corrected")
+        notify_fn(
+            f"P&L correction — {symbol} ({direction})\n"
+            f"Reported: £{_fmt_gbp(reported_pnl)} (estimated)  →  Actual: £{_fmt_gbp(real_pnl)}"
+        )
+
+    threading.Thread(target=_worker, daemon=True, name=f"pnl-correct-{symbol}-{trade_id}").start()
 
 
 def _realized_pnl_since(chat_id: str, since_ts: float) -> float:
@@ -471,6 +516,18 @@ def _fmt_for(symbol: str):
     if is_index:
         return lambda v: f"${v:,.1f}"
     return lambda v: f"${v:,.2f}"
+
+
+def _fmt_gbp(x: float, signed: bool = True) -> str:
+    """Format a £ P&L figure, rounding half-up on the decimal value.
+    Python's %.2f rounds the underlying binary double, which round-half-
+    -evens: 341.645 is stored as ~341.64499999999998 and formats as
+    "341.64" instead of the "341.65" a human (and OANDA's own statement)
+    would show. NAS100's £-per-point lands on exact .xx5 boundaries far
+    more often than XAU/US30's, which is why only its reports drifted a
+    penny short (2026-08-27)."""
+    q = Decimal(str(x)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return f"{q:+.2f}" if signed else f"{q:.2f}"
 
 
 # ── Main loop ──────────────────────────────────────────────────────────────────
@@ -870,9 +927,9 @@ def _main_loop(
                         p["resolved"] = True
                         pulled.append(symbol)
                     if pulled:
-                        logger.warning(f"[orb] {today} — daily loss cap hit (£{realized:+.2f}), pulled {pulled}")
+                        logger.warning(f"[orb] {today} — daily loss cap hit (£{_fmt_gbp(realized)}), pulled {pulled}")
                         notify_fn(
-                            f"ORB — daily loss cap hit (£{realized:+.2f} ≤ -£{daily_loss_cap:.2f}), "
+                            f"ORB — daily loss cap hit (£{_fmt_gbp(realized)} ≤ -£{_fmt_gbp(daily_loss_cap, signed=False)}), "
                             f"cancelled unfilled brackets: {', '.join(pulled)}."
                         )
                     break
@@ -1061,6 +1118,8 @@ def _monitor_trade(
                 pnl = get_trade_pnl(trade_id, acct_id, api_key, env_flag)
                 if pnl is None:
                     pnl = unrl
+                    _schedule_pnl_correction(log_id, trade_id, symbol, direction, pnl,
+                                              acct_id, api_key, env_flag, notify_fn)
                 _log_close(log_id, pnl, "oanda_timeout")
                 notify_fn(f"OANDA unreachable — check {symbol} trade manually.")
                 return pnl, "oanda_timeout"
@@ -1076,10 +1135,12 @@ def _monitor_trade(
                 pnl = get_trade_pnl(trade_id, acct_id, api_key, env_flag)
                 if pnl is None:
                     pnl = unrl
+                    _schedule_pnl_correction(log_id, trade_id, symbol, direction, pnl,
+                                              acct_id, api_key, env_flag, notify_fn)
                 _log_close(log_id, pnl, "emergency_stop")
                 notify_fn(
                     f"Emergency Stop — {symbol}\n"
-                    f"P&L: £{pnl:+.2f}  |  Held: {(time.time()-start_time)/60:.1f}m"
+                    f"P&L: £{_fmt_gbp(pnl)}  |  Held: {(time.time()-start_time)/60:.1f}m"
                 )
                 return pnl, "emergency_stop"
 
@@ -1104,9 +1165,12 @@ def _monitor_trade(
             est_tag = "  (estimated — OANDA lagged on final P&L)" if estimated else ""
             notify_fn(
                 f"{icon} — {symbol}\n"
-                f"P&L: £{pnl:+.2f}{est_tag}  |  Held: {held:.1f}m\n"
+                f"P&L: £{_fmt_gbp(pnl)}{est_tag}  |  Held: {held:.1f}m\n"
                 f"{direction} @ {fmt(entry)}  →  {exit_label}"
             )
+            if estimated:
+                _schedule_pnl_correction(log_id, trade_id, symbol, direction, pnl,
+                                          acct_id, api_key, env_flag, notify_fn)
             return pnl, reason
 
         current = fetch_mid_price(oanda_instr, acct_id, api_key, env_flag)
@@ -1173,6 +1237,8 @@ def _monitor_trade(
     pnl = get_trade_pnl(trade_id, acct_id, api_key, env_flag)
     if pnl is None:
         pnl = unrl
+        _schedule_pnl_correction(log_id, trade_id, symbol, direction, pnl,
+                                  acct_id, api_key, env_flag, notify_fn)
     _log_close(log_id, pnl, "manual")
-    notify_fn(f"{symbol} closed manually.  P&L: £{pnl:+.2f}")
+    notify_fn(f"{symbol} closed manually.  P&L: £{_fmt_gbp(pnl)}")
     return pnl, "manual"
