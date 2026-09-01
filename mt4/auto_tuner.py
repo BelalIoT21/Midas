@@ -207,16 +207,22 @@ def _tune_symbol(bo, symbol: str, df_1m, df_s5, holdout_cutoff: str) -> str:
 
 
 def run_daily_tuning(notify_fn=None) -> None:
-    """Entry point — call once/day from main.py's scheduler. Always sends one
-    consolidated Telegram message covering every symbol's evaluation, even on
-    a day where nothing changes — so a "no change" day is reported instead of
-    silent."""
+    """Entry point — call once/day from main.py's scheduler. Sends one
+    consolidated Telegram message only when there's something to report
+    (an applied change or a run failure) — a plain "no change" day for every
+    symbol stays silent, since the market's shut on weekends anyway and
+    there's nothing new for the tuner to have evaluated."""
     import os
     import backtest_orb as bo
     from data.oanda_candles import fetch_historical_range
     from mt4.scalp_trader import SYMBOLS
 
     notify_fn = notify_fn or (lambda msg: None)
+
+    if datetime.now(UTC).weekday() >= 5:  # Saturday=5, Sunday=6
+        logger.info("[auto_tuner] weekend, skipping run")
+        return
+
     _init_db()
 
     api_key  = os.getenv("OANDA_API_KEY", "")
@@ -255,5 +261,8 @@ def run_daily_tuning(notify_fn=None) -> None:
             logger.exception(f"[auto_tuner] {symbol}: run failed: {e!r}")
             summaries.append(f"{symbol}: run FAILED — {e!r}")
 
-    notify_fn("\U0001f527 Auto-tuner — daily findings\n" + "\n".join(summaries))
+    if any("ADJUSTED" in s or "FAILED" in s for s in summaries):
+        notify_fn("\U0001f527 Auto-tuner — daily findings\n" + "\n".join(summaries))
+    else:
+        logger.info("[auto_tuner] no changes today, not notifying")
     logger.info("[auto_tuner] run complete")

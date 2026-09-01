@@ -166,7 +166,10 @@ PNL_CORRECTION_DELAY_SECS = 90    # how long to wait before re-checking an estim
                                    # ever falls back to an estimate (2026-08-26), so this only
                                    # fires in the rare case OANDA is still unsettled after that —
                                    # a final safety net, not the primary path to the real number
-PNL_CORRECTION_TOLERANCE_GBP = 0.05  # ignore differences smaller than this (rounding noise)
+PNL_CORRECTION_TOLERANCE_GBP = 0.005  # ignore only float dust — 2026-09-01: 0.05 let a genuine
+                                       # 1p gap through uncorrected on top of the _fmt_gbp
+                                       # display-rounding fix above; this only matters for the
+                                       # rare case this safety net actually fires
 
 SYMBOLS = [
     {"symbol": "XAU/USD", "oanda": "XAU_USD"},
