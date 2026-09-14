@@ -172,10 +172,15 @@ PNL_CORRECTION_TOLERANCE_GBP = 0.005  # ignore only float dust — 2026-09-01: 0
                                        # rare case this safety net actually fires
 
 SYMBOLS = [
-    {"symbol": "XAU/USD", "oanda": "XAU_USD"},
     {"symbol": "NAS100",  "oanda": "NAS100_USD"},
     {"symbol": "US30",    "oanda": "US30_USD"},
 ]
+# XAU/USD paused 2026-09-14: consistent net loser in every backtest window
+# (-7.32R over Jun-Sep, -1.15R over the trailing month) and the only symbol
+# whose auto_tuner fit-period R stayed negative for days straight in live
+# logs (see mt4/auto_tuner.py). NAS100/US30 backtest breakeven-to-positive
+# over the same windows. Re-add once a walk-forward window shows it
+# clearing the same gate the other two symbols pass.
 
 # place_trade()/place_stop_entry_order() send units = lot * 100 to OANDA
 # (mt4/trader.py), so lot sizing here must divide by that same 100 to
@@ -307,6 +312,31 @@ def _realized_pnl_since(chat_id: str, since_ts: float) -> float:
         return float(row[0] or 0.0)
     except Exception:
         return 0.0
+
+
+# ── Trend/bias filter ────────────────────────────────────────────────────────
+# Validated 2026-09-14 (see backtest_orb.py's _daily_bias docstring for the
+# full numbers): only arm the bracket side agreeing with the prior day's
+# OANDA daily candle direction. Roughly triples per-trade edge on the
+# agreeing side vs. the disagreeing one; kept simple (skip the disagreeing
+# side entirely rather than half-size it) for a lower-variance strategy.
+def _daily_bias(symbol: str, api_key: str, env_flag: str) -> Optional[str]:
+    """'UP'/'DOWN' from the last COMPLETE OANDA daily candle, or None if
+    unavailable — callers must fall back to arming both sides on None,
+    same as any other pre-open data-fetch failure in this module."""
+    from data.oanda_candles import fetch_candles
+    try:
+        df = fetch_candles("1day", 3, symbol, api_key, env_flag)
+        if df.empty:
+            return None
+        last = df.iloc[-1]
+        return "UP" if last["close"] >= last["open"] else "DOWN"
+    except Exception as e:
+        logger.warning(f"[orb] {symbol} — daily bias fetch failed: {e!r}, arming both sides today")
+        return None
+
+
+_BIAS_ALLOWED_SIDE = {"UP": "BUY", "DOWN": "SELL"}
 
 
 # Trades before this are from the old momentum-scalper strategy (replaced by
@@ -562,6 +592,7 @@ def _main_loop(
     staged_balance: Optional[float] = None
     staged_margin_available: Optional[float] = None
     staged_margin_rates: dict[str, Optional[float]] = {}
+    staged_bias: dict[str, Optional[str]] = {}
 
     logger.info(f"[orb] loop running for {chat_id}, last_traded_date={last_traded_date}")
 
@@ -690,6 +721,11 @@ def _main_loop(
                     s["symbol"]: fetch_margin_rate(s["oanda"], acct_id, api_key, env_flag)
                     for s in SYMBOLS
                 }
+                staged_bias = {
+                    s["symbol"]: _daily_bias(s["symbol"], api_key, env_flag)
+                    for s in SYMBOLS
+                }
+                logger.info(f"[orb] {today} — daily bias: {staged_bias}")
                 staged_date = today
                 logger.info(f"[orb] {today} — pre-staged for the open: balance={staged_balance}")
 
@@ -826,28 +862,31 @@ def _main_loop(
                     if sell_lot > max_lot:
                         sell_lot = max(0.01, round(max_lot, 2))
 
-                # Both sides go in every time, at their correct distance from
-                # current price, resting PLACE_LEAD_SECS before the bell.
-                # Previously this skipped a side (or the whole symbol) if
-                # price was already through a level by placement time — but
-                # the re-anchoring above already keeps both levels genuinely
-                # out of reach of pre-open drift, so there's no "already
-                # through" state to detect anymore. Let the bracket stand;
-                # whichever level the market actually breaks fills, and its
-                # own SL/OCO logic below cancels the other side and manages
-                # risk from there.
+                # Trend/bias filter (2026-09-14): only arm the side agreeing
+                # with today's staged daily bias — see _daily_bias above.
+                # No bias data (fetch failed) falls back to both sides, same
+                # as any other degraded-data path in this loop. Previously
+                # both sides always went in; re-anchoring above already keeps
+                # both levels genuinely out of reach of pre-open drift, so
+                # the only reason to skip a side now is the bias filter, not
+                # an "already through" guard (removed 2026-08-01).
+                bias         = staged_bias.get(symbol)
+                allowed_side = _BIAS_ALLOWED_SIDE.get(bias)  # None -> both sides
+
                 buy_id = sell_id = None
                 t0 = time.perf_counter()
-                buy_id = place_stop_entry_order(
-                    account_id=acct_id, direction="BUY", stop_price=buy_price, sl=o_low,
-                    lot_size=buy_lot, api_key=api_key, env_flag=env_flag,
-                    instrument=oanda_instr, gtd_time=gtd_time,
-                )
-                sell_id = place_stop_entry_order(
-                    account_id=acct_id, direction="SELL", stop_price=sell_price, sl=o_high,
-                    lot_size=sell_lot, api_key=api_key, env_flag=env_flag,
-                    instrument=oanda_instr, gtd_time=gtd_time,
-                )
+                if allowed_side in (None, "BUY"):
+                    buy_id = place_stop_entry_order(
+                        account_id=acct_id, direction="BUY", stop_price=buy_price, sl=o_low,
+                        lot_size=buy_lot, api_key=api_key, env_flag=env_flag,
+                        instrument=oanda_instr, gtd_time=gtd_time,
+                    )
+                if allowed_side in (None, "SELL"):
+                    sell_id = place_stop_entry_order(
+                        account_id=acct_id, direction="SELL", stop_price=sell_price, sl=o_high,
+                        lot_size=sell_lot, api_key=api_key, env_flag=env_flag,
+                        instrument=oanda_instr, gtd_time=gtd_time,
+                    )
                 place_ms   = (time.perf_counter() - t0) * 1000
                 before_open = (open_utc - datetime.now(UTC)).total_seconds()
 
@@ -862,19 +901,22 @@ def _main_loop(
                     f"placement={place_ms:.0f}ms, {before_open:+.2f}s before the bell"
                 )
                 if not buy_id and not sell_id:
-                    why = "both stop orders were rejected by OANDA"
+                    why = ("both stop orders were rejected by OANDA" if allowed_side is None else
+                           f"the {allowed_side} order (only side allowed by today's {bias} bias) was rejected by OANDA")
                     logger.warning(f"[orb] {symbol} — no bracket placed: {why}")
                     return symbol, None, f"[warning] {symbol} — {why}, no bracket placed today."
 
-                def _tag(oid):
+                def _tag(oid, side):
+                    if allowed_side is not None and side != allowed_side:
+                        return f"  [skipped — against today's {bias} bias]"
                     return "" if oid else "  [REJECTED]"
 
                 msg = (
                     f"ORB Bracket — {symbol}\n"
                     f"{'='*28}\n"
                     f"Opening range: {fmt(o_low)} - {fmt(o_high)}\n"
-                    f"BUY stop  @ {fmt(buy_price)}  (lot {buy_lot}){_tag(buy_id)}\n"
-                    f"SELL stop @ {fmt(sell_price)}  (lot {sell_lot}){_tag(sell_id)}\n"
+                    f"BUY stop  @ {fmt(buy_price)}  (lot {buy_lot}){_tag(buy_id, 'BUY')}\n"
+                    f"SELL stop @ {fmt(sell_price)}  (lot {sell_lot}){_tag(sell_id, 'SELL')}\n"
                     f"No TP — checkpoint trail  |  cancels in {ORB_WINDOW_MINUTES}m if unfilled"
                 )
                 entry = {"oanda": oanda_instr, "buy_id": buy_id, "sell_id": sell_id, "resolved": False}

@@ -131,7 +131,7 @@ def _split_by_day(trades, holdout_cutoff: str):
     return fit, holdout
 
 
-def _tune_symbol(bo, symbol: str, df_1m, df_s5, holdout_cutoff: str) -> str:
+def _tune_symbol(bo, symbol: str, df_1m, df_s5, df_daily, holdout_cutoff: str) -> str:
     """Evaluate one symbol's candidates and return a one-line summary of the
     outcome (applied change, or why not) — always, not just on a change, so
     the caller can report every symbol's finding at the end of the run."""
@@ -146,7 +146,7 @@ def _tune_symbol(bo, symbol: str, df_1m, df_s5, holdout_cutoff: str) -> str:
             symbol, df_1m, df_s5,
             buffer=cand["buffer"], checkpoint_pct=cand["checkpoint_pct"],
             breakeven_pct=current["breakeven_pct"], pullback_frac=cand["pullback_frac"],
-            charge_spread=True,
+            charge_spread=True, df_daily=df_daily,
         )
         fit, holdout = _split_by_day(trades, holdout_cutoff)
         evaluated[key] = {
@@ -244,6 +244,7 @@ def run_daily_tuning(notify_fn=None) -> None:
 
     end_dt   = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
     start_dt = end_dt - timedelta(days=FIT_DAYS + HOLDOUT_DAYS)
+    daily_start = start_dt - timedelta(days=7)  # margin so day 1 has a prior daily candle
     holdout_cutoff = (end_dt - timedelta(days=HOLDOUT_DAYS)).strftime("%Y-%m-%d")
     cache_dir = Path(bo.__file__).parent / "data" / "cache" / "backtest_range"
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -256,7 +257,8 @@ def run_daily_tuning(notify_fn=None) -> None:
         try:
             df_1m = fetch_historical_range("1min", start_dt, end_dt, symbol, api_key, env_flag)
             df_s5 = bo._build_s5_data(symbol, start_dt, end_dt, api_key, env_flag, cache_dir)
-            summaries.append(_tune_symbol(bo, symbol, df_1m, df_s5, holdout_cutoff))
+            df_daily = fetch_historical_range("1day", daily_start, end_dt, symbol, api_key, env_flag)
+            summaries.append(_tune_symbol(bo, symbol, df_1m, df_s5, df_daily, holdout_cutoff))
         except Exception as e:
             logger.exception(f"[auto_tuner] {symbol}: run failed: {e!r}")
             summaries.append(f"{symbol}: run FAILED — {e!r}")

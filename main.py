@@ -60,7 +60,7 @@ def main() -> None:
             send_text_to(
                 chat_id,
                 "✅ <b>Opening Range Breakout trader started.</b>\n"
-                "Symbols: XAU/USD | NAS100 | US30\n"
+                "Symbols: NAS100 | US30\n"
                 "Trades once a day at NYSE open (9:30 AM ET) only.\n"
                 "No TP — trailing SL only. Use /stop to stop.",
             )

@@ -100,29 +100,31 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def strategy_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     _log_cmd(update)
-    from config import ORB_RISK_PCT, ORB_BUFFER_POINTS, ORB_WINDOW_MINUTES
+    from config import ORB_RISK_PCT, ORB_WINDOW_MINUTES
+    from mt4.scalp_trader import SYMBOLS, CHECKPOINT_PCT, BREAKEVEN_PCT
+
+    symbol_lines = "\n".join(f"• {s['symbol']}" for s in SYMBOLS)
 
     await update.message.reply_text(
         "📖 <b>Opening Range Breakout Strategy</b>\n"
         f"{'━'*32}\n\n"
         "<b>How it works:</b>\n"
         "1. Waits for the first 1-min candle at NYSE open (9:30 AM ET)\n"
-        f"2. Places a buy-stop {ORB_BUFFER_POINTS:g} points above its high\n"
-        f"   and a sell-stop {ORB_BUFFER_POINTS:g} points below its low\n"
-        "3. Whichever side triggers first cancels the other\n"
+        "2. Only arms the bracket side agreeing with yesterday's daily\n"
+        "   candle direction (green day → BUY only, red day → SELL only)\n"
+        "3. Buy-stop above its high / sell-stop below its low, per-symbol\n"
+        "   buffer (auto-tuned daily — see mt4/tuned_params.py)\n"
         "4. SL = the opposite side of the opening range\n"
         "5. No TP — checkpoint trail only:\n"
-        "   • SL moves to breakeven early (0.08R)\n"
-        "   • then locks to the last 0.15R checkpoint passed\n"
+        f"   • SL moves to breakeven early ({BREAKEVEN_PCT:g}R)\n"
+        f"   • then locks to the last {CHECKPOINT_PCT:g}R checkpoint passed\n"
         "   • ...but only on a real pullback, so noise doesn't\n"
         "     shake winners out early\n"
         f"6. Any bracket still unfilled after {ORB_WINDOW_MINUTES} minutes is cancelled\n\n"
         "<b>Symbols:</b>\n"
-        "• XAU/USD — Gold\n"
-        "• NAS100 — Nasdaq 100\n"
-        "• US30 — Dow Jones\n\n"
+        f"{symbol_lines}\n\n"
         "<b>Settings:</b>\n"
-        "• Up to 3 trades a day — one per symbol, at market open only\n"
+        f"• Up to {len(SYMBOLS)} trades a day — one per symbol, at market open only\n"
         f"• {ORB_RISK_PCT*100:.0f}% risk per trade, flat across all symbols\n"
         "• Emergency close: scaled to 3x the trade's own risk",
         parse_mode="HTML",

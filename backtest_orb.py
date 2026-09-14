@@ -92,6 +92,43 @@ def _buffer_for(symbol: str) -> float:
     return get_tuned_params(symbol)["buffer"]
 
 
+# ── Trend/bias filter ────────────────────────────────────────────────────────
+# Validated 2026-09-14: only taking the ORB breakout that agrees with the
+# PRIOR day's OANDA daily candle direction (close >= open -> UP -> only take
+# BUY; else only SELL) roughly triples per-trade edge on the side that
+# agrees vs. the side that disagrees (6mo sample, 257 trades: WITH bias WR
+# 63.5%/PF 2.22/+0.317R avg, AGAINST bias WR 53.8%/PF 1.30/+0.088R avg —
+# still net positive, not a pure loser, but consistently weaker on both
+# NAS100 and US30 individually and across every window tested). Chose to
+# skip the against-bias side entirely (not half-size it) for a simpler,
+# higher-quality, lower-variance strategy — see scratchpad
+# trend_filter_oanda_daily.py in that session for the full comparison.
+# An earlier pass using a UTC-midnight day split (not OANDA's actual daily
+# candle) overstated this effect (looked like against-bias was a net
+# loser) — that was a day-boundary artifact, not a real reason it's this
+# strong; the number backing the live decision is the OANDA-daily-candle
+# one above.
+def _daily_bias(df_daily: "pd.DataFrame") -> dict:
+    """date -> 'UP'/'DOWN', from the prior COMPLETE OANDA daily candle.
+
+    OANDA 'D' candles are timestamped at their OPEN (21:00 UTC = 5pm NY,
+    the forex day rollover), so a row dated e.g. Aug 26 actually spans
+    Aug 26 21:00 UTC -> Aug 27 21:00 UTC and describes the session most
+    people would call "Aug 27" (that's when its own NY hours fall). A row
+    at index i therefore represents calendar day dates[i].date()+1, not
+    dates[i].date() — bias for that day comes from the PRIOR row (i-1).
+    Getting this off by one silently guts the filter (confirmed
+    2026-09-14: without the +1, ~85% of days still passed both sides
+    through instead of the validated ~55%)."""
+    bias: dict = {}
+    dates = list(df_daily.index)
+    for i in range(1, len(dates)):
+        prev = df_daily.iloc[i - 1]
+        session_day = dates[i].date() + timedelta(days=1)
+        bias[session_day] = "UP" if prev["close"] >= prev["open"] else "DOWN"
+    return bias
+
+
 def _is_skip_day(d: date) -> bool:
     """News-day filter — mirrors the live bot: NFP (first Friday of the
     month, 8:30 ET release) plus any explicit ORB_SKIP_DATES."""
@@ -154,17 +191,24 @@ def _fetch_s5_window(symbol: str, start: datetime, end: datetime, api_key: str, 
 _S5_PRE_OPEN_BUFFER_SECS = 30
 
 def _build_s5_data(symbol: str, start_dt: datetime, end_dt: datetime,
-                   api_key: str, env_flag: str, cache_dir: Path) -> pd.DataFrame:
+                   api_key: str, env_flag: str, cache_dir: Path,
+                   open_time_fn=None, session_label: str = "ny") -> pd.DataFrame:
     """S5 candles for every trading day's fill window, cached as one parquet.
     Starts PLACE_LEAD_SECS+buffer before the open — brackets rest live from
     open_utc - PLACE_LEAD_SECS, so fetching from open_utc onward (as this did
     before 2026-08-01) silently couldn't simulate any fill in that pre-open
     window at all. The cache filename bakes in the lead time so a later
     PLACE_LEAD_SECS change can't silently reuse a window that's now too
-    short."""
+    short.
+
+    open_time_fn(date) -> datetime picks the session open (default: NY cash
+    open, _ny_open_utc) — pass a different one to test another session
+    (e.g. a fixed-UTC-hour lambda) without touching the NY-open cache."""
+    open_time_fn = open_time_fn or _ny_open_utc
+    label_suffix = "" if session_label == "ny" else f"_{session_label}"
     safe_sym   = symbol.replace("/", "")
     lead_secs  = PLACE_LEAD_SECS + _S5_PRE_OPEN_BUFFER_SECS
-    cache_file = cache_dir / f"{safe_sym}_s5open_{start_dt.date()}_{end_dt.date()}_lead{lead_secs}.parquet"
+    cache_file = cache_dir / f"{safe_sym}_s5open{label_suffix}_{start_dt.date()}_{end_dt.date()}_lead{lead_secs}.parquet"
     if cache_file.exists():
         df = pd.read_parquet(cache_file)
         print(f"  {symbol}: {len(df):,} S5 bars (cached)")
@@ -175,7 +219,7 @@ def _build_s5_data(symbol: str, start_dt: datetime, end_dt: datetime,
     fetched = 0
     while d <= end_dt.date():
         if d.weekday() < 5:
-            open_utc = _ny_open_utc(d)
+            open_utc = open_time_fn(d)
             try:
                 win = _fetch_s5_window(
                     symbol, open_utc - timedelta(seconds=lead_secs),
@@ -199,8 +243,12 @@ def _build_s5_data(symbol: str, start_dt: datetime, end_dt: datetime,
 
 
 def _find_fill_s5(df_1m: pd.DataFrame, df_s5: pd.DataFrame, open_utc: datetime,
-                  buffer: float):
+                  buffer: float, allowed_direction: str | None = None):
     """S5-resolution fill search modelling live placement latency + guard.
+    allowed_direction=None checks both sides (default); "BUY"/"SELL" means
+    only that side's stop order was ever placed — mirrors the live trend
+    filter, which only arms the bracket side agreeing with the prior day's
+    bias, so a disagreeing level breaching is a non-event, not a fill.
     Returns (direction, entry, initial_sl, fill_ts) or None."""
     # Reference candle moved back a minute (2026-07-27, mirrors the live
     # bot): it closes a full PLACE_LEAD_SECS+ before the open instead of
@@ -248,8 +296,8 @@ def _find_fill_s5(df_1m: pd.DataFrame, df_s5: pd.DataFrame, open_utc: datetime,
 
     for ts, bar in window.iterrows():
         o, h, l = bar["open"], bar["high"], bar["low"]
-        buy_hit  = h >= buy_price
-        sell_hit = l <= sell_price
+        buy_hit  = (allowed_direction != "SELL") and h >= buy_price
+        sell_hit = (allowed_direction != "BUY")  and l <= sell_price
         if buy_hit and sell_hit:
             if abs(o - buy_price) <= abs(o - sell_price):
                 return "BUY", buy_price, o_low, ts
@@ -262,8 +310,9 @@ def _find_fill_s5(df_1m: pd.DataFrame, df_s5: pd.DataFrame, open_utc: datetime,
 
 
 def _find_fill(df_1m: pd.DataFrame, open_utc: datetime,
-               buffer: float):
-    """Returns (direction, entry, initial_sl, fill_ts) or None if no fill / no data."""
+               buffer: float, allowed_direction: str | None = None):
+    """Returns (direction, entry, initial_sl, fill_ts) or None if no fill / no data.
+    allowed_direction: see _find_fill_s5."""
     # Mirrors the live bot's reference candle (2026-07-27): the one before
     # the bell's own candle, not the one that closes exactly at the open.
     ref_time = open_utc - timedelta(minutes=2)
@@ -283,8 +332,8 @@ def _find_fill(df_1m: pd.DataFrame, open_utc: datetime,
 
     for ts, bar in window.iterrows():
         o, h, l = bar["open"], bar["high"], bar["low"]
-        buy_hit  = h >= buy_price
-        sell_hit = l <= sell_price
+        buy_hit  = (allowed_direction != "SELL") and h >= buy_price
+        sell_hit = (allowed_direction != "BUY")  and l <= sell_price
         if buy_hit and sell_hit:
             # Bar data can't tell us which was touched first — assume
             # whichever stop sat closer to the bar's open was hit first.
@@ -359,10 +408,17 @@ def _simulate_exit(df_after: pd.DataFrame, direction: str, entry: float, sl: flo
 def _run_symbol(symbol: str, df_1m: pd.DataFrame, df_s5: pd.DataFrame | None = None,
                 buffer: float | None = None, checkpoint_pct: float | None = None,
                 breakeven_pct: float | None = None, pullback_frac: float | None = None,
-                charge_spread: bool = True) -> list[OrbTrade]:
+                charge_spread: bool = True, df_daily: pd.DataFrame | None = None,
+                use_trend_filter: bool = True) -> list[OrbTrade]:
     """Any of buffer/checkpoint_pct/breakeven_pct/pullback_frac left as None
     defaults to that symbol's current live value (mt4/tuned_params.py) —
-    pass explicit values to test a candidate without touching live state."""
+    pass explicit values to test a candidate without touching live state.
+
+    df_daily + use_trend_filter (default on, matching live): only take the
+    breakout side agreeing with the prior day's bias (see _daily_bias). No
+    df_daily, or no prior-day bias for a given date, falls back to both
+    sides that day — same fallback the live bot uses when its daily-candle
+    fetch fails."""
     is_index = symbol in ("NAS100", "US30")
     fmt = (lambda v: f"{v:,.1f}") if is_index else (lambda v: f"{v:,.2f}")
 
@@ -373,6 +429,9 @@ def _run_symbol(symbol: str, df_1m: pd.DataFrame, df_s5: pd.DataFrame | None = N
     pbk = tp["pullback_frac"]  if pullback_frac   is None else pullback_frac
     spread_cost = SPREAD_COST.get(symbol, 0.0) if charge_spread else 0.0
 
+    bias_map = _daily_bias(df_daily) if (use_trend_filter and df_daily is not None and not df_daily.empty) else {}
+    _ALLOWED = {"UP": "BUY", "DOWN": "SELL"}
+
     start_day = df_1m.index.min().date()
     end_day   = df_1m.index.max().date()
 
@@ -381,10 +440,11 @@ def _run_symbol(symbol: str, df_1m: pd.DataFrame, df_s5: pd.DataFrame | None = N
     while d <= end_day:
         if d.weekday() < 5 and not _is_skip_day(d):
             open_utc = _ny_open_utc(d)
+            allowed_direction = _ALLOWED.get(bias_map.get(d))
             if df_s5 is not None and not df_s5.empty:
-                fill = _find_fill_s5(df_1m, df_s5, open_utc, buf)
+                fill = _find_fill_s5(df_1m, df_s5, open_utc, buf, allowed_direction)
             else:
-                fill = _find_fill(df_1m, open_utc, buf)
+                fill = _find_fill(df_1m, open_utc, buf, allowed_direction)
             if fill is not None:
                 direction, entry, sl, fill_ts = fill
                 risk = abs(entry - sl)
@@ -518,6 +578,8 @@ def main() -> None:
                         help="skip the per-trade spread charge (optimistic mid-price fills)")
     parser.add_argument("--breakdown", action="store_true",
                         help="print per-symbol weekday breakdown")
+    parser.add_argument("--no-trend-filter", action="store_true",
+                        help="disable the prior-day trend/bias filter (default: on, matches live)")
     args = parser.parse_args()
 
     api_key  = os.getenv("OANDA_API_KEY", "")
@@ -578,12 +640,29 @@ def main() -> None:
     )
 
     buffers = {s["symbol"]: _buffer_for(s["symbol"]) for s in SYMBOLS}
+    use_trend_filter = not args.no_trend_filter
     print(f"\nBuffers: {buffers}  |  spread charge: {'OFF' if args.raw else SPREAD_COST}"
-          f"  |  NFP filter: {'ON' if ORB_SKIP_NFP else 'off'}")
+          f"  |  NFP filter: {'ON' if ORB_SKIP_NFP else 'off'}"
+          f"  |  trend filter: {'on' if use_trend_filter else 'OFF'}")
+
+    daily_data: dict[str, pd.DataFrame] = {}
+    if use_trend_filter:
+        daily_start = start_dt - timedelta(days=7)  # margin so day 1 has a prior daily candle
+        for sym_cfg in SYMBOLS:
+            sym = sym_cfg["symbol"]
+            if sym not in sym_data:
+                continue
+            try:
+                daily_data[sym] = fetch_historical_range("1day", daily_start, end_dt, sym, api_key, env_flag)
+            except Exception as e:
+                print(f"  {sym}: daily-candle fetch FAILED — {e} (trend filter falls back to both sides)")
 
     all_trades: list[OrbTrade] = []
     for sym, df in sym_data.items():
-        all_trades.extend(_run_symbol(sym, df, s5_data.get(sym), charge_spread=not args.raw))
+        all_trades.extend(_run_symbol(
+            sym, df, s5_data.get(sym), charge_spread=not args.raw,
+            df_daily=daily_data.get(sym), use_trend_filter=use_trend_filter,
+        ))
 
     _report(all_trades, INITIAL_BALANCE, trading_days)
     if args.breakdown:
