@@ -414,11 +414,11 @@ def _run_symbol(symbol: str, df_1m: pd.DataFrame, df_s5: pd.DataFrame | None = N
     defaults to that symbol's current live value (mt4/tuned_params.py) —
     pass explicit values to test a candidate without touching live state.
 
-    df_daily + use_trend_filter (default on, matching live): only take the
-    breakout side agreeing with the prior day's bias (see _daily_bias). No
-    df_daily, or no prior-day bias for a given date, falls back to both
-    sides that day — same fallback the live bot uses when its daily-candle
-    fetch fails."""
+    df_daily + use_trend_filter (default on IF df_daily is passed — the live
+    bot does not use this filter as of 2026-09-15, see mt4/scalp_trader.py):
+    only take the breakout side agreeing with the prior day's bias (see
+    _daily_bias). No df_daily, or no prior-day bias for a given date, falls
+    back to both sides that day."""
     is_index = symbol in ("NAS100", "US30")
     fmt = (lambda v: f"{v:,.1f}") if is_index else (lambda v: f"{v:,.2f}")
 
@@ -578,8 +578,9 @@ def main() -> None:
                         help="skip the per-trade spread charge (optimistic mid-price fills)")
     parser.add_argument("--breakdown", action="store_true",
                         help="print per-symbol weekday breakdown")
-    parser.add_argument("--no-trend-filter", action="store_true",
-                        help="disable the prior-day trend/bias filter (default: on, matches live)")
+    parser.add_argument("--trend-filter", action="store_true",
+                        help="enable the prior-day trend/bias filter (default: off, matches live — "
+                             "reverted 2026-09-15, see mt4/scalp_trader.py. Flag kept for re-testing the idea.)")
     args = parser.parse_args()
 
     api_key  = os.getenv("OANDA_API_KEY", "")
@@ -640,7 +641,7 @@ def main() -> None:
     )
 
     buffers = {s["symbol"]: _buffer_for(s["symbol"]) for s in SYMBOLS}
-    use_trend_filter = not args.no_trend_filter
+    use_trend_filter = args.trend_filter
     print(f"\nBuffers: {buffers}  |  spread charge: {'OFF' if args.raw else SPREAD_COST}"
           f"  |  NFP filter: {'ON' if ORB_SKIP_NFP else 'off'}"
           f"  |  trend filter: {'on' if use_trend_filter else 'OFF'}")

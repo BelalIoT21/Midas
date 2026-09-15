@@ -16,6 +16,14 @@ from config import OANDA_API_KEY, OANDA_ACCOUNT_ID, OANDA_PRACTICE
 
 logger = logging.getLogger(__name__)
 
+# Legacy single-symbol default from the old Tap 'n' Barrel gold strategy —
+# only used as a fallback by place_limit_order/place_trade/fetch_spread/
+# open_basket when no `instrument` is passed. None of those are called by
+# the live ORB path (mt4/scalp_trader.py always passes an explicit
+# instrument), so this only matters if one of those functions is ever
+# reused without that argument.
+_INSTRUMENT = "XAU_USD"
+
 
 def parse_oanda_time(ts: str) -> datetime:
     """OANDA timestamps carry nanosecond precision (9 fractional digits),

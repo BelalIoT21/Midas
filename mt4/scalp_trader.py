@@ -2,7 +2,9 @@
 mt4/scalp_trader.py — Opening Range Breakout (ORB) Auto-Trader
 
 Strategy:
-  • Trades once a day, only at the NYSE cash open (9:30 AM ET, DST-aware)
+  • Trades once a day per symbol, only at the NYSE cash open (9:30 AM ET,
+    DST-aware), on whatever's currently listed in SYMBOLS below (NAS100 +
+    US30 as of 2026-09-14 — XAU/USD paused, see SYMBOLS)
   • Reference candle is the one BEFORE the bell's own candle (9:28:00-9:28:59
     ET, not 9:29:00-9:29:59) — it closes well ahead of 9:30:00, so the range
     is known, the trade is sized, and the stop orders are resting at OANDA
@@ -10,24 +12,29 @@ Strategy:
     against the opening burst. Everything slow (balance, margin available,
     margin rates) is pre-staged at ~9:29 on top of that. Both sides of the
     bracket always go in, at their correct distance from the opening range —
-    no side is skipped for being "already through" and no fill is voided for
+    no side is skipped for being "already through", no fill is voided for
     landing before 9:30:00 (2026-07-30: skipping on that basis just meant no
-    bracket at all some days). Whichever side the market actually reaches
-    first is taken as the real signal, and its own SL/OCO immediately cancels
-    the other side:
-      - a buy-stop  ORB_BUFFER_POINTS above that candle's high
-      - a sell-stop ORB_BUFFER_POINTS below that candle's low
-    on XAU/USD, NAS100 and US30 simultaneously
+    bracket at all some days), and no side is skipped based on any prior-day
+    signal (2026-09-14's trend/bias filter shipped and was reverted
+    2026-09-15 after one live day — see git log). Whichever side the market
+    actually reaches first is taken as the real signal, and its own SL/OCO
+    immediately cancels the other side:
+      - a buy-stop  above that candle's high
+      - a sell-stop below that candle's low
+    offset by each symbol's own buffer (auto-tuned daily — see
+    mt4/tuned_params.py), placed on every symbol in SYMBOLS simultaneously
   • Initial SL on fill = the opposite side of the opening range (classic ORB
     stop placement) — whichever side triggers first cancels the other
-  • Risk: flat ORB_RISK_PCT of balance per trade, same across all 3 symbols
-  • No TP — checkpoint-trail exit: SL locks to the last-passed 0.15R
-    checkpoint once price gives back a fraction of one checkpoint's distance
-    from peak. That giveback fraction widens with checkpoints hit (see
-    _pullback_frac_for), so winners past the first checkpoint get more room
-    instead of every trade being clipped at the same tiny pullback
+  • Risk: flat ORB_RISK_PCT of balance per trade, same across all symbols
+  • No TP — checkpoint-trail exit: SL locks to the last-passed checkpoint
+    (per-symbol checkpoint_pct, see mt4/tuned_params.py) once price gives
+    back a fraction of one checkpoint's distance from peak. That giveback
+    fraction widens with checkpoints hit (see _pullback_frac_for), so
+    winners past the first checkpoint get more room instead of every trade
+    being clipped at the same tiny pullback
   • Any stop order still unfilled after ORB_WINDOW_MINUTES is cancelled —
-    at most 3 trades a day, no re-entries, nothing outside the open window
+    at most len(SYMBOLS) trades a day, no re-entries, nothing outside the
+    open window
 """
 import logging
 import sqlite3
@@ -314,31 +321,6 @@ def _realized_pnl_since(chat_id: str, since_ts: float) -> float:
         return 0.0
 
 
-# ── Trend/bias filter ────────────────────────────────────────────────────────
-# Validated 2026-09-14 (see backtest_orb.py's _daily_bias docstring for the
-# full numbers): only arm the bracket side agreeing with the prior day's
-# OANDA daily candle direction. Roughly triples per-trade edge on the
-# agreeing side vs. the disagreeing one; kept simple (skip the disagreeing
-# side entirely rather than half-size it) for a lower-variance strategy.
-def _daily_bias(symbol: str, api_key: str, env_flag: str) -> Optional[str]:
-    """'UP'/'DOWN' from the last COMPLETE OANDA daily candle, or None if
-    unavailable — callers must fall back to arming both sides on None,
-    same as any other pre-open data-fetch failure in this module."""
-    from data.oanda_candles import fetch_candles
-    try:
-        df = fetch_candles("1day", 3, symbol, api_key, env_flag)
-        if df.empty:
-            return None
-        last = df.iloc[-1]
-        return "UP" if last["close"] >= last["open"] else "DOWN"
-    except Exception as e:
-        logger.warning(f"[orb] {symbol} — daily bias fetch failed: {e!r}, arming both sides today")
-        return None
-
-
-_BIAS_ALLOWED_SIDE = {"UP": "BUY", "DOWN": "SELL"}
-
-
 # Trades before this are from the old momentum-scalper strategy (replaced by
 # ORB on Jul 8, 2026) and would skew win rate/P&L for the current strategy.
 _ORB_STRATEGY_START_TS = 1783468800.0   # 2026-07-08 00:00:00 UTC
@@ -592,7 +574,6 @@ def _main_loop(
     staged_balance: Optional[float] = None
     staged_margin_available: Optional[float] = None
     staged_margin_rates: dict[str, Optional[float]] = {}
-    staged_bias: dict[str, Optional[str]] = {}
 
     logger.info(f"[orb] loop running for {chat_id}, last_traded_date={last_traded_date}")
 
@@ -633,9 +614,23 @@ def _main_loop(
                     continue
                 if t["trade_id"] in monitored_trade_ids:
                     continue
+                sym_cfg = known_instruments[t["instrument"]]
                 if t["sl"] is None:
+                    # Same rule as a same-session fill with no SL attached
+                    # (below, in the fill-watching loop) — never leave a
+                    # position unmanaged. Previously this silently `continue`d
+                    # forever with no log or alert, so a trade that lost its
+                    # SL (OANDA hiccup, manual removal) before a bot restart
+                    # would sit open indefinitely with zero risk management
+                    # and zero visibility. Mark it seen so this fires once,
+                    # not every ~30s loop tick.
+                    monitored_trade_ids.add(t["trade_id"])
+                    notify_fn(
+                        f"[warning] {sym_cfg['symbol']} — found untracked trade with "
+                        f"no SL attached, closing for safety."
+                    )
+                    close_trade(t["trade_id"], acct_id, api_key, env_flag)
                     continue
-                sym_cfg   = known_instruments[t["instrument"]]
                 direction = "BUY" if t["units"] > 0 else "SELL"
                 lot       = abs(t["units"]) / 100
                 monitored_trade_ids.add(t["trade_id"])
@@ -721,11 +716,6 @@ def _main_loop(
                     s["symbol"]: fetch_margin_rate(s["oanda"], acct_id, api_key, env_flag)
                     for s in SYMBOLS
                 }
-                staged_bias = {
-                    s["symbol"]: _daily_bias(s["symbol"], api_key, env_flag)
-                    for s in SYMBOLS
-                }
-                logger.info(f"[orb] {today} — daily bias: {staged_bias}")
                 staged_date = today
                 logger.info(f"[orb] {today} — pre-staged for the open: balance={staged_balance}")
 
@@ -862,31 +852,34 @@ def _main_loop(
                     if sell_lot > max_lot:
                         sell_lot = max(0.01, round(max_lot, 2))
 
-                # Trend/bias filter (2026-09-14): only arm the side agreeing
-                # with today's staged daily bias — see _daily_bias above.
-                # No bias data (fetch failed) falls back to both sides, same
-                # as any other degraded-data path in this loop. Previously
-                # both sides always went in; re-anchoring above already keeps
-                # both levels genuinely out of reach of pre-open drift, so
-                # the only reason to skip a side now is the bias filter, not
-                # an "already through" guard (removed 2026-08-01).
-                bias         = staged_bias.get(symbol)
-                allowed_side = _BIAS_ALLOWED_SIDE.get(bias)  # None -> both sides
-
+                # Both sides go in every time, at their correct distance from
+                # current price, resting PLACE_LEAD_SECS before the bell.
+                # (A prior-day trend/bias filter that only armed the side
+                # agreeing with yesterday's daily candle shipped 2026-09-14
+                # and was reverted 2026-09-15: on its first live day it left
+                # both NAS100 and US30 with only the BUY side armed — bias
+                # was UP on both from a single prior green candle — and the
+                # market sold off, turning a would-be SELL breakout into one
+                # big BUY loss (NAS100) and one no-fill (US30, price never
+                # reached the lone BUY stop). A single day's bias reading is
+                # too noisy a signal to gate out an entire side; re-anchoring
+                # above already keeps both levels genuinely out of reach of
+                # pre-open drift, so there's no "already through" state to
+                # detect either. Whichever level the market actually breaks
+                # fills, and its own SL/OCO logic below cancels the other
+                # side and manages risk from there.
                 buy_id = sell_id = None
                 t0 = time.perf_counter()
-                if allowed_side in (None, "BUY"):
-                    buy_id = place_stop_entry_order(
-                        account_id=acct_id, direction="BUY", stop_price=buy_price, sl=o_low,
-                        lot_size=buy_lot, api_key=api_key, env_flag=env_flag,
-                        instrument=oanda_instr, gtd_time=gtd_time,
-                    )
-                if allowed_side in (None, "SELL"):
-                    sell_id = place_stop_entry_order(
-                        account_id=acct_id, direction="SELL", stop_price=sell_price, sl=o_high,
-                        lot_size=sell_lot, api_key=api_key, env_flag=env_flag,
-                        instrument=oanda_instr, gtd_time=gtd_time,
-                    )
+                buy_id = place_stop_entry_order(
+                    account_id=acct_id, direction="BUY", stop_price=buy_price, sl=o_low,
+                    lot_size=buy_lot, api_key=api_key, env_flag=env_flag,
+                    instrument=oanda_instr, gtd_time=gtd_time,
+                )
+                sell_id = place_stop_entry_order(
+                    account_id=acct_id, direction="SELL", stop_price=sell_price, sl=o_high,
+                    lot_size=sell_lot, api_key=api_key, env_flag=env_flag,
+                    instrument=oanda_instr, gtd_time=gtd_time,
+                )
                 place_ms   = (time.perf_counter() - t0) * 1000
                 before_open = (open_utc - datetime.now(UTC)).total_seconds()
 
@@ -901,22 +894,19 @@ def _main_loop(
                     f"placement={place_ms:.0f}ms, {before_open:+.2f}s before the bell"
                 )
                 if not buy_id and not sell_id:
-                    why = ("both stop orders were rejected by OANDA" if allowed_side is None else
-                           f"the {allowed_side} order (only side allowed by today's {bias} bias) was rejected by OANDA")
+                    why = "both stop orders were rejected by OANDA"
                     logger.warning(f"[orb] {symbol} — no bracket placed: {why}")
                     return symbol, None, f"[warning] {symbol} — {why}, no bracket placed today."
 
-                def _tag(oid, side):
-                    if allowed_side is not None and side != allowed_side:
-                        return f"  [skipped — against today's {bias} bias]"
+                def _tag(oid):
                     return "" if oid else "  [REJECTED]"
 
                 msg = (
                     f"ORB Bracket — {symbol}\n"
                     f"{'='*28}\n"
                     f"Opening range: {fmt(o_low)} - {fmt(o_high)}\n"
-                    f"BUY stop  @ {fmt(buy_price)}  (lot {buy_lot}){_tag(buy_id, 'BUY')}\n"
-                    f"SELL stop @ {fmt(sell_price)}  (lot {sell_lot}){_tag(sell_id, 'SELL')}\n"
+                    f"BUY stop  @ {fmt(buy_price)}  (lot {buy_lot}){_tag(buy_id)}\n"
+                    f"SELL stop @ {fmt(sell_price)}  (lot {sell_lot}){_tag(sell_id)}\n"
                     f"No TP — checkpoint trail  |  cancels in {ORB_WINDOW_MINUTES}m if unfilled"
                 )
                 entry = {"oanda": oanda_instr, "buy_id": buy_id, "sell_id": sell_id, "resolved": False}
@@ -1145,8 +1135,19 @@ def _monitor_trade(
     # A stop hit closes the position by crossing the spread, so any SL we
     # place to "lock in" profit or breakeven must sit one spread further out
     # than the nominal target, or the round-trip spread cost eats the locked
-    # amount.
-    spread_buffer = fetch_spread(acct_id, api_key, env_flag, instrument=oanda_instr) or 0.0
+    # amount. Refreshed periodically below (SPREAD_REFRESH_SECS), not just
+    # read once at trade start — a stale reading (or a single failed fetch
+    # silently defaulting to 0) would otherwise leave that safety margin
+    # wrong for the trade's whole life, e.g. if a news spike widens the
+    # spread well past whatever it was at fill.
+    spread_buffer = fetch_spread(acct_id, api_key, env_flag, instrument=oanda_instr)
+    if spread_buffer is None:
+        logger.warning(f"[scalp] {symbol} — initial spread fetch failed, starting with 0 buffer until it refreshes")
+        spread_buffer = 0.0
+    last_spread_fetch = time.time()
+    SPREAD_REFRESH_SECS = 10   # re-check this often rather than every poll —
+                               # keeps the buffer current without doubling
+                               # API calls on every ~1s tick
 
     # Scale the emergency-stop to this trade's own position size instead of a
     # flat £ figure — see _EMERGENCY_R_MULT above.
@@ -1221,6 +1222,12 @@ def _monitor_trade(
         current = fetch_mid_price(oanda_instr, acct_id, api_key, env_flag)
         if current is None:
             continue
+
+        if time.time() - last_spread_fetch >= SPREAD_REFRESH_SECS:
+            fresh_spread = fetch_spread(acct_id, api_key, env_flag, instrument=oanda_instr)
+            if fresh_spread is not None:
+                spread_buffer = fresh_spread
+            last_spread_fetch = time.time()
 
         if direction == "BUY":
             peak = max(peak, current)

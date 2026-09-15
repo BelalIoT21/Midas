@@ -34,12 +34,14 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     is_new  = add_subscriber(chat_id)
     acct    = get_oanda_account(chat_id)
     _log_cmd(update, f"new={is_new}")
+    from mt4.scalp_trader import SYMBOLS, CHECKPOINT_PCT
 
     connect_block = (
         "✅ <b>OANDA connected</b> — use /trade to start auto-trading."
         if acct else
         "⚡ <b>No account linked.</b>  Use /connect to link your OANDA account."
     )
+    symbols_str = ", ".join(s["symbol"] for s in SYMBOLS)
 
     await update.message.reply_text(
         "🥇 <b>Midas — Opening Range Breakout</b>\n"
@@ -50,8 +52,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• Buy-stop / sell-stop bracket around the opening 1-min candle\n"
         "• First side to trigger cancels the other\n"
         "• SL at opposite side of the opening range — no TP\n"
-        "• Locks profit at 0.15R checkpoints on a pullback\n"
-        "• Up to 3 trades a day — Gold, NAS100, US30\n\n"
+        f"• Locks profit at checkpoints on a pullback (auto-tuned per symbol, ~{CHECKPOINT_PCT:g}R)\n"
+        f"• Up to {len(SYMBOLS)} trades a day — {symbols_str}\n\n"
         f"{connect_block}\n\n"
         "Type /help to see all commands.",
         parse_mode="HTML",
@@ -110,10 +112,10 @@ async def strategy_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         f"{'━'*32}\n\n"
         "<b>How it works:</b>\n"
         "1. Waits for the first 1-min candle at NYSE open (9:30 AM ET)\n"
-        "2. Only arms the bracket side agreeing with yesterday's daily\n"
-        "   candle direction (green day → BUY only, red day → SELL only)\n"
-        "3. Buy-stop above its high / sell-stop below its low, per-symbol\n"
-        "   buffer (auto-tuned daily — see mt4/tuned_params.py)\n"
+        "2. Both sides go in every time — buy-stop above the range high,\n"
+        "   sell-stop below its low, per-symbol buffer (auto-tuned daily\n"
+        "   — see mt4/tuned_params.py)\n"
+        "3. Whichever side triggers first cancels the other\n"
         "4. SL = the opposite side of the opening range\n"
         "5. No TP — checkpoint trail only:\n"
         f"   • SL moves to breakeven early ({BREAKEVEN_PCT:g}R)\n"
@@ -154,10 +156,12 @@ async def trade_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     ok = start(chat_id, acct, lambda msg: send_text_to(chat_id, msg))
     if ok:
+        from mt4.scalp_trader import SYMBOLS
+        symbols_str = " + ".join(s["symbol"] for s in SYMBOLS)
         await update.message.reply_text(
             "✅ <b>ORB trader started</b>\n\n"
             "Trades once a day at NYSE open (9:30 AM ET) only.\n"
-            "Gold + NAS100 + US30  •  No TP  •  Trailing SL\n"
+            f"{symbols_str}  •  No TP  •  Trailing SL\n"
             "I'll notify you on every bracket, fill and exit.\n\n"
             "Use /stop to stop.",
             parse_mode="HTML",
