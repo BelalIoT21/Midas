@@ -1,5 +1,5 @@
 """
-Midas — Momentum Scalp Auto-Trader
+Midas — OANDA auto-trader (trend portfolio by default, no-wick optional)
 """
 import logging
 import sys
@@ -40,7 +40,7 @@ def _register_commands() -> None:
 
 
 def main() -> None:
-    print("[midas] Starting Midas Scalp trader...")
+    print("[midas] Starting Midas...")
     init_db()
     _register_commands()
 
@@ -53,21 +53,22 @@ def main() -> None:
         print(f"[midas] Deploying {len(account_ids)} OANDA account(s)...")
 
     if accounts:
-        from mt4.scalp_trader import start as start_scalp
+        from config import MIDAS_STRATEGY
         for acct in accounts:
             chat_id = str(acct["chat_id"])
-            start_scalp(chat_id, acct, lambda msg, cid=chat_id: send_text_to(cid, msg))
-            send_text_to(
-                chat_id,
-                "✅ <b>Opening Range Breakout trader started.</b>\n"
-                "Symbols: NAS100 | US30\n"
-                "Trades once a day at NYSE open (9:30 AM ET) only.\n"
-                "No TP — trailing SL only. Use /stop to stop.",
-            )
-            print(f"[midas] Scalp trader started for {chat_id}")
+            notify = lambda msg, cid=chat_id: send_text_to(cid, msg)
+            if MIDAS_STRATEGY == "nowick":
+                from mt4.nowick_trader import start as start_nowick, SYMBOLS
+                start_nowick(chat_id, acct, notify)
+                notify("✅ <b>No-wick trader started.</b>\n"
+                       f"Pairs: {' | '.join(s['symbol'] for s in SYMBOLS)}")
+            else:
+                from mt4.trend_trader import start as start_trend
+                start_trend(chat_id, acct, notify)
+            print(f"[midas] {MIDAS_STRATEGY} trader started for {chat_id}")
     else:
         send_text(
-            "🥇 <b>Midas Scalp Trader — Online</b>\n"
+            "🥇 <b>Midas — Online</b>\n"
             "No account linked yet. Use /connect to link your OANDA account."
         )
 
@@ -78,15 +79,8 @@ def main() -> None:
         keepalive_accounts([a["metaapi_account_id"] for a in get_oanda_accounts()
                             if a.get("metaapi_account_id")])
 
-    def _run_auto_tuner():
-        from mt4.auto_tuner import run_daily_tuning
-        run_daily_tuning(notify_fn=send_text)
-
     scheduler = BackgroundScheduler(timezone="UTC")
     scheduler.add_job(_keepalive, "interval", minutes=10, id="keepalive")
-    # 22:15 UTC — well after the NY cash session (21:00 UTC / 20:00 during
-    # EDT) so today's ORB trade has closed and counts in the tuner's data.
-    scheduler.add_job(_run_auto_tuner, "cron", hour=22, minute=15, id="auto_tuner")
     scheduler.start()
 
     app = build_app()

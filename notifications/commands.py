@@ -1,5 +1,5 @@
 """
-notifications/commands.py — Telegram bot command handlers for Midas ORB bot
+notifications/commands.py — Telegram bot command handlers for Midas (No-Wick strategy)
 """
 import logging
 import requests
@@ -34,26 +34,23 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     is_new  = add_subscriber(chat_id)
     acct    = get_oanda_account(chat_id)
     _log_cmd(update, f"new={is_new}")
-    from mt4.scalp_trader import SYMBOLS, CHECKPOINT_PCT
+    from mt4.nowick_trader import SYMBOLS
 
     connect_block = (
         "✅ <b>OANDA connected</b> — use /trade to start auto-trading."
         if acct else
         "⚡ <b>No account linked.</b>  Use /connect to link your OANDA account."
     )
-    symbols_str = ", ".join(s["symbol"] for s in SYMBOLS)
-
     await update.message.reply_text(
-        "🥇 <b>Midas — Opening Range Breakout</b>\n"
+        "🥇 <b>Midas — No-Wick Candle Trader</b>\n"
         f"{'━'*32}\n\n"
         f"{'Welcome! You are now subscribed.' if is_new else 'Welcome back.'}\n\n"
         "<b>Strategy:</b>\n"
-        "• Trades once a day, only at NYSE open (9:30 AM ET)\n"
-        "• Buy-stop / sell-stop bracket around the opening 1-min candle\n"
-        "• First side to trigger cancels the other\n"
-        "• SL at opposite side of the opening range — no TP\n"
-        f"• Locks profit at checkpoints on a pullback (auto-tuned per symbol, ~{CHECKPOINT_PCT:g}R)\n"
-        f"• Up to {len(SYMBOLS)} trades a day — {symbols_str}\n\n"
+        "• Hunts candles that closed with no wick (15m / 30m / 1H)\n"
+        "• Only with the trend (internal BOS + 4H alignment)\n"
+        "• Limit order on the flat side, price must tap within 9 candles\n"
+        "• SL beyond structure, TP 1:1\n"
+        f"• Pairs: {', '.join(s['symbol'] for s in SYMBOLS)}\n\n"
         f"{connect_block}\n\n"
         "Type /help to see all commands.",
         parse_mode="HTML",
@@ -75,25 +72,21 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "⚡ <b>No account linked</b>\n"
         "/connect — link your OANDA account"
     )
-
     await update.message.reply_text(
-        "🥇 <b>Midas — Opening Range Breakout</b>\n"
+        "🥇 <b>Midas — No-Wick Candle Trader</b>\n"
         f"{'━'*32}\n\n"
-
         "🤖 <b>Auto-Trader</b>\n"
-        "/trade       — start ORB auto-trader (trades at NYSE open only)\n"
-        "/stop        — stop auto-trader\n"
-        "/status      — current status\n\n"
-
+        "/trade       — start the no-wick auto-trader\n"
+        "/stop        — stop it (pending orders cancelled, open trades keep SL/TP)\n"
+        "/status      — pending setups, open trades, today's W/L\n"
+        "/news        — red-folder news blocking trades\n\n"
         "📊 <b>Performance</b>\n"
         "/trades      — last 10 trades\n"
-        "/stats       — overall win rate and P&L\n\n"
-
+        "/stats       — win rate, P&L and total R\n\n"
         f"🔗 <b>OANDA</b>\n"
         f"{oanda_block}\n\n"
-
         "ℹ️ <b>Strategy</b>\n"
-        "/strategy    — how the ORB strategy works",
+        "/strategy    — the no-wick rules",
         parse_mode="HTML",
     )
 
@@ -102,33 +95,36 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def strategy_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     _log_cmd(update)
-    from config import ORB_RISK_PCT, ORB_WINDOW_MINUTES
-    from mt4.scalp_trader import SYMBOLS, CHECKPOINT_PCT, BREAKEVEN_PCT
+    from config import (NOWICK_RISK_PCT, NOWICK_MAX_OPEN, NOWICK_DAILY_MAX_LOSSES,
+                        NOWICK_DAILY_MAX_WINS, NOWICK_NEWS_FILTER)
+    from mt4.nowick_trader import SYMBOLS, PARAMS
 
-    symbol_lines = "\n".join(f"• {s['symbol']}" for s in SYMBOLS)
-
+    manage_txt = {
+        "none":    "Trades are left alone until SL or TP",
+        "sl_only": "Opposite no-wick while in profit → SL to breakeven",
+        "both":    "Opposite no-wick → SL to BE in profit, TP to BE in drawdown",
+    }[PARAMS.manage]
     await update.message.reply_text(
-        "📖 <b>Opening Range Breakout Strategy</b>\n"
+        "📖 <b>No-Wick Candle Strategy</b>\n"
         f"{'━'*32}\n\n"
-        "<b>How it works:</b>\n"
-        "1. Waits for the first 1-min candle at NYSE open (9:30 AM ET)\n"
-        "2. Both sides go in every time — buy-stop above the range high,\n"
-        "   sell-stop below its low, per-symbol buffer (auto-tuned daily\n"
-        "   — see mt4/tuned_params.py)\n"
-        "3. Whichever side triggers first cancels the other\n"
-        "4. SL = the opposite side of the opening range\n"
-        "5. No TP — checkpoint trail only:\n"
-        f"   • SL moves to breakeven early ({BREAKEVEN_PCT:g}R)\n"
-        f"   • then locks to the last {CHECKPOINT_PCT:g}R checkpoint passed\n"
-        "   • ...but only on a real pullback, so noise doesn't\n"
-        "     shake winners out early\n"
-        f"6. Any bracket still unfilled after {ORB_WINDOW_MINUTES} minutes is cancelled\n\n"
-        "<b>Symbols:</b>\n"
-        f"{symbol_lines}\n\n"
+        "<b>The candle:</b> bullish with no bottom wick, or bearish with no top wick. "
+        "Price only moved one way, leaving an imbalance it tends to come back and fill.\n\n"
+        "<b>Rules:</b>\n"
+        "1. Timeframes 1H → 30m → 15m (higher one wins)\n"
+        "2. Trend = most recent break of structure, bodies only\n"
+        "3. Aligned with 4H → 1 BOS is enough; against 4H → need 2 BOS in a row\n"
+        f"4. Limit at the flat side{' (or one Gann level earlier when it sits low in the leg)' if PARAMS.preentry else ''}\n"
+        f"5. Must be tapped within {PARAMS.tap_window} candles or it expires\n"
+        f"6. SL beyond the last swing + {PARAMS.sl_buffer_pips:g} pip, "
+        f"{PARAMS.min_sl_pips:g}–{PARAMS.max_sl_pips:g} pips allowed\n"
+        "7. TP 1:1, pulled in to unbroken structure if 1:1 is unrealistic\n"
+        f"8. {manage_txt}\n\n"
+        "<b>Skips:</b> conflicting no-wicks, late/overextended trends, NY open, late NY, "
+        f"first 3h of Asia{', red-folder news ±1h' if NOWICK_NEWS_FILTER else ''}, Friday after 16:00 NY\n\n"
         "<b>Settings:</b>\n"
-        f"• Up to {len(SYMBOLS)} trades a day — one per symbol, at market open only\n"
-        f"• {ORB_RISK_PCT*100:.0f}% risk per trade, flat across all symbols\n"
-        "• Emergency close: scaled to 3x the trade's own risk",
+        f"• {NOWICK_RISK_PCT*100:g}% risk per trade, max {NOWICK_MAX_OPEN} open, one per pair\n"
+        f"• Done for the day after {NOWICK_DAILY_MAX_LOSSES} losses or {NOWICK_DAILY_MAX_WINS} wins\n"
+        f"• Pairs: {', '.join(s['symbol'] for s in SYMBOLS)}",
         parse_mode="HTML",
     )
 
@@ -139,59 +135,37 @@ async def trade_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = str(update.effective_chat.id)
     _log_cmd(update)
     acct    = get_oanda_account(chat_id)
-
     if not acct:
-        await update.message.reply_text(
-            "⚡ No OANDA account linked. Use /connect first.",
-            parse_mode="HTML",
-        )
+        await update.message.reply_text("⚡ No OANDA account linked. Use /connect first.", parse_mode="HTML")
         return
 
-    from mt4.scalp_trader import start, is_running
+    from config import MIDAS_STRATEGY
     from notifications.bot import send_text_to
+    if MIDAS_STRATEGY != "nowick":
+        from mt4.trend_trader import start as t_start, is_running as t_running
+        if t_running(chat_id):
+            await update.message.reply_text("Trend trader is already running. Use /status.")
+            return
+        if t_start(chat_id, acct, lambda msg: send_text_to(chat_id, msg)):
+            await update.message.reply_text("✅ <b>Trend trader started.</b> Checking signals now.",
+                                            parse_mode="HTML")
+        return
+    from mt4.nowick_trader import start, is_running, SYMBOLS
 
     if is_running(chat_id):
         await update.message.reply_text("Auto-trader is already running. Use /status to check.")
         return
-
     ok = start(chat_id, acct, lambda msg: send_text_to(chat_id, msg))
     if ok:
-        from mt4.scalp_trader import SYMBOLS
-        symbols_str = " + ".join(s["symbol"] for s in SYMBOLS)
         await update.message.reply_text(
-            "✅ <b>ORB trader started</b>\n\n"
-            "Trades once a day at NYSE open (9:30 AM ET) only.\n"
-            f"{symbols_str}  •  No TP  •  Trailing SL\n"
-            "I'll notify you on every bracket, fill and exit.\n\n"
-            "Use /stop to stop.",
+            "✅ <b>No-wick trader started</b>\n\n"
+            f"{' • '.join(s['symbol'] for s in SYMBOLS)}\n"
+            "Scans every 15 minutes. I'll message you on every setup, fill, "
+            "breakeven move and exit.\n\nUse /stop to stop.",
             parse_mode="HTML",
         )
     else:
         await update.message.reply_text("Failed to start. Try again.")
-
-
-# ── /fireorb ──────────────────────────────────────────────────────────────────
-
-async def fireorb_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    chat_id = str(update.effective_chat.id)
-    _log_cmd(update)
-    acct = get_oanda_account(chat_id)
-
-    if not acct:
-        await update.message.reply_text(
-            "⚡ No OANDA account linked. Use /connect first.",
-            parse_mode="HTML",
-        )
-        return
-
-    from mt4.scalp_trader import test_orb
-    from notifications.bot import send_text_to
-
-    await update.message.reply_text(
-        "🧪 Manually firing ORB stop orders 3% away from market on all 3 symbols "
-        "(won't fill, auto-expire in 15m)...",
-    )
-    test_orb(chat_id, acct, lambda msg: send_text_to(chat_id, msg))
 
 
 # ── /stop ─────────────────────────────────────────────────────────────────────
@@ -199,12 +173,21 @@ async def fireorb_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 async def stop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = str(update.effective_chat.id)
     _log_cmd(update)
-    from mt4.scalp_trader import stop
-    stopped = stop(chat_id)
-    if stopped:
+    from config import MIDAS_STRATEGY
+    if MIDAS_STRATEGY != "nowick":
+        from mt4.trend_trader import stop as t_stop
+        if t_stop(chat_id):
+            await update.message.reply_text(
+                "⏹ <b>Trend trader stopped.</b> Positions stay open on OANDA (no stops by design). "
+                "Close them in OANDA if you want to be flat. /trade to restart.", parse_mode="HTML")
+        else:
+            await update.message.reply_text("Trader is not running.")
+        return
+    from mt4.nowick_trader import stop
+    if stop(chat_id):
         await update.message.reply_text(
             "⏹ <b>Auto-trader stopped.</b>\n"
-            "Any open trade will close at SL (trailing).\n"
+            "Pending limit orders are being cancelled. Open trades keep their SL/TP on OANDA.\n"
             "Use /trade to restart.",
             parse_mode="HTML",
         )
@@ -217,54 +200,80 @@ async def stop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = str(update.effective_chat.id)
     _log_cmd(update)
-    from mt4.scalp_trader import is_running, has_open_trade
     from datetime import datetime, timezone
-    from zoneinfo import ZoneInfo
+    import pandas as pd
+    from mt4.nowick_trader import is_running, snapshot, _tf_label, _fmt_px
+    from signals.nowick import in_session
 
-    running    = is_running(chat_id)
-    open_trade = has_open_trade(chat_id)
-    ny_now     = datetime.now(timezone.utc).astimezone(ZoneInfo("America/New_York"))
-    is_weekday = ny_now.weekday() < 5
-    ny_time    = ny_now.strftime("%H:%M")
+    running = is_running(chat_id)
+    snap    = snapshot(chat_id)
+    now     = datetime.now(timezone.utc)
+    sess    = "✅ in session" if in_session(pd.Timestamp(now)) else "💤 outside session"
 
-    status_icon = "▶ RUNNING" if running else "⏹ STOPPED"
-    trade_icon  = "🔴 Trade open" if open_trade else "⬜ No open trade"
+    lines = [
+        "📊 <b>Midas Status</b>", "━"*28,
+        f"Bot:     {'▶ RUNNING' if running else '⏹ STOPPED'}",
+        f"Market:  {sess}  ({now:%H:%M} UTC)",
+        f"Today:   {snap['wins']}W / {snap['losses']}L",
+    ]
+    if snap["last_scan"]:
+        lines.append(f"Last scan: {snap['last_scan']:%H:%M} UTC")
+    if snap["open"]:
+        lines.append("\n<b>Open trades</b>")
+        for sym, s in snap["open"].items():
+            lines.append(f"• {sym} {s.direction} {_tf_label(s.tf)} @ {_fmt_px(sym, s.entry)}" if s
+                         else f"• {sym} (from before restart)")
+    if snap["pending"]:
+        lines.append("\n<b>Waiting for tap</b>")
+        for sym, s in snap["pending"].items():
+            lines.append(f"• {sym} {s.direction} {_tf_label(s.tf)} limit {_fmt_px(sym, s.entry)} "
+                         f"until {s.expires:%H:%M} UTC")
+    if not snap["open"] and not snap["pending"]:
+        lines.append("\nNo setups right now.")
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
-    await update.message.reply_text(
-        f"📊 <b>Midas Status</b>\n"
-        f"{'━'*28}\n"
-        f"Bot:        {status_icon}\n"
-        f"Trade:      {trade_icon}\n"
-        f"NY time:    {ny_time}  ({'weekday — scanning' if is_weekday else 'weekend — no trading'})\n\n"
-        "Use /trades to see recent trades.",
-        parse_mode="HTML",
-    )
+
+# ── /news ─────────────────────────────────────────────────────────────────────
+
+async def news_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    _log_cmd(update)
+    from datetime import datetime, timezone, timedelta
+    from data import news
+    from mt4.nowick_trader import SYMBOLS
+
+    news.upcoming("EUR/USD")          # refreshes the feed if stale
+    ccys = {c for s in SYMBOLS for c in s["symbol"].split("/")}
+    now = datetime.now(timezone.utc)
+    evs = [e for e in news._events if e[1] in ccys and now - timedelta(hours=1) <= e[0] <= now + timedelta(days=2)]
+    if not evs:
+        await update.message.reply_text("No red-folder news for the traded currencies in the next 48h "
+                                        "(or the calendar feed is unreachable).")
+        return
+    lines = ["🟥 <b>Red-folder news (next 48h)</b>", "━"*28]
+    for t, ccy, title in sorted(evs)[:15]:
+        lines.append(f"{t:%a %H:%M} UTC  <b>{ccy}</b>  {title}")
+    lines.append("\nNo entries on those pairs 1h either side.")
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
 
 # ── /stats ────────────────────────────────────────────────────────────────────
 
 async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    chat_id = str(update.effective_chat.id)
     _log_cmd(update)
-    from mt4.scalp_trader import get_stats
+    from mt4.nowick_trader import get_stats
 
-    s      = get_stats()
-    total  = s["total"]
-    wins   = s["wins"]
-    losses = total - wins
-    wr     = round(wins / total * 100, 1) if total else 0
-    pnl    = s["total_pnl"]
-
-    if total == 0:
-        await update.message.reply_text("No completed trades yet.")
+    s = get_stats()
+    if s["total"] == 0:
+        await update.message.reply_text("No completed no-wick trades yet.")
         return
-
+    decided = s["wins"] + s["losses"]
+    wr = round(s["wins"] / decided * 100, 1) if decided else 0
     await update.message.reply_text(
-        f"📈 <b>Trade Stats</b>\n"
+        f"📈 <b>No-Wick Stats</b>\n"
         f"{'━'*28}\n"
-        f"Trades:   {total}  ({wins}W / {losses}L)\n"
-        f"Win Rate: <b>{wr}%</b>\n"
-        f"Total P&L: <b>£{pnl:+,.2f}</b>",
+        f"Trades:    {s['total']}  ({s['wins']}W / {s['losses']}L / {s['total'] - decided}BE)\n"
+        f"Win rate:  <b>{wr}%</b>\n"
+        f"Total:     <b>{s['total_r']:+.2f}R</b>  •  £{s['total_pnl']:+,.2f}",
         parse_mode="HTML",
     )
 
@@ -272,26 +281,22 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 # ── /trades ───────────────────────────────────────────────────────────────────
 
 async def trades_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    chat_id = str(update.effective_chat.id)
     _log_cmd(update)
-    from mt4.scalp_trader import get_recent_trades
     import time
+    from mt4.nowick_trader import get_recent_trades, _tf_label
 
     trades = get_recent_trades(10)
     if not trades:
         await update.message.reply_text("No trades recorded yet.")
         return
-
     lines = [f"📋 <b>Last {len(trades)} Trades</b>", "━"*28]
     for t in trades:
-        icon    = "✅" if (t.get("final_pnl") or 0) > 0 else ("❌" if t.get("final_pnl") is not None else "🔄")
-        sym     = t.get("symbol", "?")
-        d       = t.get("direction", "?")
-        pnl     = t.get("final_pnl")
-        pnl_str = f"£{pnl:+.2f}" if pnl is not None else "open"
-        ts      = time.strftime("%d %b %H:%M", time.gmtime(t.get("entry_time", 0)))
-        lines.append(f"{icon} {sym} {d}  {pnl_str}  <i>{ts}</i>")
-
+        pnl = t.get("final_pnl")
+        icon = "🔄" if pnl is None else ("✅" if pnl > 0.01 else ("🟰" if abs(pnl) <= 0.01 else "❌"))
+        r = t.get("r_mult")
+        res = "open" if pnl is None else f"£{pnl:+.2f}" + (f" ({r:+.2f}R)" if r is not None else "")
+        ts = time.strftime("%d %b %H:%M", time.gmtime(t.get("entry_time", 0)))
+        lines.append(f"{icon} {t['symbol']} {t['direction']} {_tf_label(t['tf'])}  {res}  <i>{ts}</i>")
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
 
@@ -382,7 +387,7 @@ async def connect_account_id(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await update.message.reply_text(
         f"✅ <b>OANDA Connected ({label})</b>\n\n"
         f"Account: <code>{oanda_account_id}</code>  ({currency})\n\n"
-        "Use /trade to start the ORB auto-trader.",
+        "Use /trade to start the no-wick auto-trader.",
         parse_mode="HTML",
     )
     return ConversationHandler.END
@@ -403,8 +408,9 @@ async def disconnect_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if acct and acct.get("metaapi_account_id"):
         from mt4.trader import delete_provision
         delete_provision(acct["metaapi_account_id"])
-    from mt4.scalp_trader import stop
-    stop(chat_id)
+    from mt4.nowick_trader import stop
+    from mt4.trend_trader import stop as t_stop
+    stop(chat_id); t_stop(chat_id)
     if delete_oanda_account(chat_id):
         await update.message.reply_text(
             "🔌 <b>OANDA disconnected.</b> Auto-trader stopped.\n"
@@ -415,21 +421,189 @@ async def disconnect_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await update.message.reply_text("No OANDA account was linked.")
 
 
+
+# ══ Trend-following commands (MIDAS_STRATEGY=trend) ══════════════════════════
+
+def _home(acct) -> str:
+    from mt4.nowick_trader import _account_currency
+    return _account_currency(acct["metaapi_account_id"], acct["password"], acct.get("server", "practice"))
+
+
+async def trend_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = str(update.effective_chat.id)
+    is_new = add_subscriber(chat_id)
+    acct = get_oanda_account(chat_id)
+    _log_cmd(update, f"new={is_new}")
+    from config import TREND_INSTRUMENTS
+    from mt4.trend_trader import _name
+    await update.message.reply_text(
+        "🥇 <b>Midas — Trend Portfolio</b>\n"
+        f"{'━'*32}\n\n"
+        f"{'Welcome! You are now subscribed.' if is_new else 'Welcome back.'}\n\n"
+        "Holds markets while their 12-month trend is up, steps aside when it turns. "
+        "Rebalanced once a month. Built on a 54-year backtest.\n\n"
+        f"Markets: {', '.join(_name(i) for i, _ in TREND_INSTRUMENTS)}\n\n"
+        + ("✅ OANDA connected — /trade to start." if acct else "⚡ /connect to link your OANDA account.")
+        + "\n\n/help for all commands.",
+        parse_mode="HTML",
+    )
+
+
+async def trend_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    _log_cmd(update)
+    await update.message.reply_text(
+        "🥇 <b>Midas — Trend Portfolio</b>\n"
+        f"{'━'*32}\n\n"
+        "🤖 <b>Trader</b>\n"
+        "/trade      — start (rebalances monthly)\n"
+        "/stop       — stop (positions stay open)\n"
+        "/status     — positions, P&L, NAV vs start\n"
+        "/signals    — current trend of every market (no trading)\n"
+        "/rebalance  — rebalance right now\n\n"
+        "📊 <b>History</b>\n"
+        "/trades     — last rebalance orders\n\n"
+        "🔗 <b>OANDA</b>\n"
+        "/account  /connect  /disconnect\n\n"
+        "ℹ️ /strategy — how it works",
+        parse_mode="HTML",
+    )
+
+
+async def trend_strategy(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    _log_cmd(update)
+    from config import (TREND_INSTRUMENTS, TREND_TARGET_VOL, TREND_REBALANCE,
+                        TREND_MAX_LEVERAGE, TREND_ALLOW_LIVE)
+    from mt4.trend_trader import _name
+    mk = "\n".join(f"• {_name(i)} — {'long or short' if m == 'both' else 'long or flat'}"
+                     for i, m in TREND_INSTRUMENTS)
+    await update.message.reply_text(
+        "📖 <b>Trend Portfolio</b>\n"
+        f"{'━'*32}\n\n"
+        "1. Once a month, look at each market's last 12 months\n"
+        "2. Up over 12 months → hold it. Down → get out (or go short where allowed)\n"
+        "3. Size each market so they all carry the same risk (calmer markets get bigger positions)\n"
+        "4. No stop losses or targets: the trend itself is the exit\n\n"
+        f"<b>Markets</b>\n{mk}\n\n"
+        "<b>Settings</b>\n"
+        f"• {TREND_TARGET_VOL * 100:g}% target volatility per market, split across {len(TREND_INSTRUMENTS)}\n"
+        f"• Max exposure {TREND_MAX_LEVERAGE:g}× NAV  •  rebalance {TREND_REBALANCE}\n"
+        f"• {'Live accounts allowed' if TREND_ALLOW_LIVE else 'Practice accounts only'}\n\n"
+        "<b>Backtest 1972–2026</b> (this basket): Sharpe 1.29, worst year −11%, "
+        "+13% in 2008. Expect long flat stretches, and the basket was picked with hindsight. "
+        "OANDA overnight financing isn't in the backtest.",
+        parse_mode="HTML",
+    )
+
+
+async def trend_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = str(update.effective_chat.id)
+    _log_cmd(update)
+    acct = get_oanda_account(chat_id)
+    from mt4.trend_trader import is_running, get_start, _name
+    from mt4.trader import fetch_nav, fetch_positions
+    lines = ["📊 <b>Midas Trend Status</b>", "━"*28,
+             f"Trader: {'▶ RUNNING' if is_running(chat_id) else '⏹ STOPPED'}"]
+    if acct:
+        a, k, e = acct["metaapi_account_id"], acct["password"], acct.get("server", "practice")
+        nav = fetch_nav(a, k, e)
+        pos = fetch_positions(a, k, e) or {}
+        start_nav, start_ts = get_start(chat_id)
+        if nav:
+            lines.append(f"NAV: <b>{nav:,.2f}</b>" + (
+                f"  ({(nav / start_nav - 1) * 100:+.2f}% since start)" if start_nav else ""))
+        if pos:
+            lines.append("\n<b>Positions</b>")
+            for ins, p in pos.items():
+                lines.append(f"• {_name(ins)}: {p['units']:+,.0f} units  P&L {p['upl']:+,.2f}")
+        else:
+            lines.append("\nNo open positions.")
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
+async def trend_signals(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = str(update.effective_chat.id)
+    _log_cmd(update)
+    acct = get_oanda_account(chat_id)
+    if not acct:
+        await update.message.reply_text("Link an account with /connect first.")
+        return
+    msg = await update.message.reply_text("Reading 12-month trends...")
+    import asyncio
+    from mt4.trend_trader import build_plan, _name
+    plan, nav = await asyncio.to_thread(build_plan, acct, _home(acct))
+    lines = ["🧭 <b>Current trends</b> (no orders placed)", "━"*28]
+    for r in plan:
+        nm = _name(r["instrument"])
+        if not r.get("ok"):
+            lines.append(f"⚪ {nm}: {r.get('why')}")
+            continue
+        state = "🟢 LONG" if r["signal"] > 0 else ("🔴 SHORT" if r["signal"] < 0 else "⚪ FLAT")
+        tgt = f" → target {r['target']:,.0f} (now {r['current']:,.0f})" if "target" in r else ""
+        lines.append(f"{state} {nm}: 12m {r['momentum'] * 100:+.1f}%, vol {r['vol'] * 100:.0f}%{tgt}")
+    await msg.edit_text("\n".join(lines), parse_mode="HTML")
+
+
+async def trend_rebalance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = str(update.effective_chat.id)
+    _log_cmd(update)
+    from mt4.trend_trader import force_rebalance
+    if force_rebalance(chat_id):
+        await update.message.reply_text("🔁 Rebalancing now, results in a moment.")
+    else:
+        await update.message.reply_text("Trader isn't running. /trade first.")
+
+
+async def trend_trades(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    _log_cmd(update)
+    import time
+    from mt4.trend_trader import get_recent_orders, _name
+    rows = get_recent_orders(12)
+    if not rows:
+        await update.message.reply_text("No rebalance orders yet.")
+        return
+    lines = ["📋 <b>Recent rebalance orders</b>", "━"*28]
+    for r in rows:
+        ts = time.strftime("%d %b", time.gmtime(r["ts"]))
+        icon = "✅" if r["ok"] else "❌"
+        lines.append(f"{icon} {ts}  {_name(r['instrument'])}: {r['from_units']:,.0f} → {r['to_units']:,.0f}"
+                     f"  @ {r['price']:,.5g}")
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
+TREND_BOT_COMMANDS = [
+    BotCommand("trade",     "Start the trend trader"),
+    BotCommand("stop",      "Stop the trader"),
+    BotCommand("status",    "Positions, P&L, NAV"),
+    BotCommand("signals",   "Current 12-month trends"),
+    BotCommand("rebalance", "Rebalance right now"),
+    BotCommand("trades",    "Recent rebalance orders"),
+    BotCommand("account",   "OANDA balance"),
+    BotCommand("strategy",  "How it works"),
+    BotCommand("connect",   "Link your OANDA account"),
+    BotCommand("disconnect","Unlink OANDA account"),
+    BotCommand("help",      "Show all commands"),
+]
+
 # ── Bot commands list ─────────────────────────────────────────────────────────
 
 BOT_COMMANDS = [
-    BotCommand("trade",      "Start ORB auto-trader"),
+    BotCommand("trade",      "Start the no-wick auto-trader"),
     BotCommand("stop",       "Stop auto-trader"),
-    BotCommand("status",     "Current status and open trades"),
+    BotCommand("status",     "Pending setups, open trades, today's W/L"),
+    BotCommand("news",       "Red-folder news blocking trades"),
     BotCommand("trades",     "Last 10 trades"),
-    BotCommand("stats",      "Win rate and total P&L"),
+    BotCommand("stats",      "Win rate, P&L and R"),
     BotCommand("account",    "OANDA balance and account info"),
-    BotCommand("strategy",   "How the ORB strategy works"),
-    BotCommand("fireorb",    "Manually fire test ORB orders"),
+    BotCommand("strategy",   "The no-wick rules"),
     BotCommand("connect",    "Link your OANDA account"),
     BotCommand("disconnect", "Unlink OANDA account"),
     BotCommand("help",       "Show all commands"),
 ]
+
+
+from config import MIDAS_STRATEGY as _STRAT
+if _STRAT != "nowick":
+    BOT_COMMANDS = TREND_BOT_COMMANDS
 
 
 # ── Build app ─────────────────────────────────────────────────────────────────
@@ -446,16 +620,21 @@ def build_app() -> Application:
         fallbacks=[CommandHandler("cancel", connect_cancel)],
     )
 
-    app.add_handler(CommandHandler("start",      start))
-    app.add_handler(CommandHandler("help",       help_cmd))
+    trend = _STRAT != "nowick"
+    app.add_handler(CommandHandler("start",      trend_start if trend else start))
+    app.add_handler(CommandHandler("help",       trend_help if trend else help_cmd))
     app.add_handler(CommandHandler("trade",      trade_cmd))
-    app.add_handler(CommandHandler("fireorb",    fireorb_cmd))
     app.add_handler(CommandHandler("stop",       stop_cmd))
-    app.add_handler(CommandHandler("status",     status_cmd))
-    app.add_handler(CommandHandler("trades",     trades_cmd))
-    app.add_handler(CommandHandler("stats",      stats_cmd))
+    app.add_handler(CommandHandler("status",     trend_status if trend else status_cmd))
+    app.add_handler(CommandHandler("trades",     trend_trades if trend else trades_cmd))
     app.add_handler(CommandHandler("account",    account_cmd))
-    app.add_handler(CommandHandler("strategy",   strategy_cmd))
+    app.add_handler(CommandHandler("strategy",   trend_strategy if trend else strategy_cmd))
+    if trend:
+        app.add_handler(CommandHandler("signals",   trend_signals))
+        app.add_handler(CommandHandler("rebalance", trend_rebalance))
+    else:
+        app.add_handler(CommandHandler("news",  news_cmd))
+        app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_handler(CommandHandler("disconnect", disconnect_cmd))
     app.add_handler(connect_conv)
 
