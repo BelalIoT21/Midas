@@ -864,6 +864,8 @@ def partial_close_trade(
 
 
 def _price_fmt(instrument: str) -> str:
+    if "JPY" in instrument:
+        return ".3f"          # OANDA rejects 5dp prices on JPY pairs
     if any(x in instrument for x in ("GBP", "EUR", "CHF", "JPY", "AUD", "NZD", "CAD")):
         return ".5f"
     if any(x in instrument for x in ("US30", "NAS", "SPX", "UK100", "DE30", "JP225", "AU200")):
@@ -944,6 +946,157 @@ def update_trade_sl_tp(
         return False
     except Exception as exc:
         logger.warning(f"[oanda] update_trade_sl_tp exception: {exc!r}")
+        return False
+
+
+def place_limit_entry_order(
+    account_id: str,
+    direction:  str,
+    price:      float,
+    sl:         float,
+    tp:         float,
+    units:      int,
+    api_key:    str,
+    env_flag:   str = "",
+    instrument: str = "",
+    gtd_time:   str | None = None,
+    decimals:   int = 5,
+) -> str | None:
+    """
+    No-Wick entry: pending LIMIT at the no-wick level with SL and TP attached
+    on fill. gtd_time makes OANDA expire it by itself once the 9-candle tap
+    window is over, even if Midas is down. Returns the orderID or None.
+    """
+    if env_flag == "live":
+        base = "https://api-fxtrade.oanda.com"
+    elif env_flag == "practice":
+        base = "https://api-fxpractice.oanda.com"
+    else:
+        base = _BASE_URL
+    u = abs(int(units)) * (-1 if direction == "SELL" else 1)
+    f = f".{decimals}f"
+    order: dict = {
+        "type":             "LIMIT",
+        "instrument":       instrument,
+        "units":            str(u),
+        "price":            format(price, f),
+        "positionFill":     "DEFAULT",
+        "stopLossOnFill":   {"price": format(sl, f), "timeInForce": "GTC"},
+        "takeProfitOnFill": {"price": format(tp, f), "timeInForce": "GTC"},
+    }
+    if gtd_time:
+        order["timeInForce"] = "GTD"
+        order["gtdTime"] = gtd_time
+    else:
+        order["timeInForce"] = "GTC"
+    try:
+        resp = requests.post(
+            f"{base}/v3/accounts/{account_id}/orders",
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json={"order": order},
+            timeout=20,
+        )
+        if resp.ok:
+            data = resp.json()
+            if data.get("orderCancelTransaction"):
+                logger.warning(f"[oanda] limit entry cancelled on create: "
+                               f"{data['orderCancelTransaction'].get('reason')}")
+                return None
+            oid = (data.get("orderCreateTransaction") or {}).get("id")
+            logger.info(f"[oanda] {instrument} {direction} LIMIT {oid} @ {format(price, f)}")
+            return oid
+        logger.warning(f"[oanda] limit entry failed {resp.status_code}: {resp.text[:400]}")
+        return None
+    except Exception as exc:
+        logger.warning(f"[oanda] place_limit_entry_order exception: {exc!r}")
+        return None
+
+
+def _base(env_flag: str) -> str:
+    if env_flag == "live":
+        return "https://api-fxtrade.oanda.com"
+    if env_flag == "practice":
+        return "https://api-fxpractice.oanda.com"
+    return _BASE_URL
+
+
+def fetch_nav(account_id: str, api_key: str, env_flag: str = "") -> float | None:
+    """Account NAV (balance + unrealized P&L). None on failure."""
+    try:
+        resp = _get_with_rollover_retry(f"{_base(env_flag)}/v3/accounts/{account_id}/summary",
+                                        headers={"Authorization": f"Bearer {api_key}"}, timeout=30)
+        if resp.ok:
+            return float(resp.json()["account"]["NAV"])
+        logger.warning(f"[oanda] NAV fetch failed {resp.status_code}")
+    except Exception as exc:
+        logger.warning(f"[oanda] fetch_nav error: {exc!r}")
+    return None
+
+
+def fetch_positions(account_id: str, api_key: str, env_flag: str = "") -> dict | None:
+    """{instrument: {"units": net units (+long/-short), "upl": unrealized P&L}}. None on failure."""
+    try:
+        resp = _get_with_rollover_retry(f"{_base(env_flag)}/v3/accounts/{account_id}/openPositions",
+                                        headers={"Authorization": f"Bearer {api_key}"}, timeout=20)
+        if not resp.ok:
+            logger.warning(f"[oanda] positions fetch failed {resp.status_code}")
+            return None
+        out = {}
+        for p in resp.json().get("positions", []):
+            units = float(p["long"].get("units", 0)) + float(p["short"].get("units", 0))
+            out[p["instrument"]] = {"units": units, "upl": float(p.get("unrealizedPL") or 0)}
+        return out
+    except Exception as exc:
+        logger.warning(f"[oanda] fetch_positions error: {exc!r}")
+        return None
+
+
+_SPEC_CACHE: dict[str, tuple[int, float]] = {}
+
+
+def fetch_instrument_spec(account_id: str, api_key: str, env_flag: str, instrument: str) -> tuple[int, float]:
+    """(tradeUnitsPrecision, minimumTradeSize) for an instrument, e.g. (1, 0.1) when
+    OANDA allows tenths of a unit. Falls back to whole units."""
+    if instrument in _SPEC_CACHE:
+        return _SPEC_CACHE[instrument]
+    try:
+        resp = requests.get(f"{_base(env_flag)}/v3/accounts/{account_id}/instruments",
+                            headers={"Authorization": f"Bearer {api_key}"},
+                            params={"instruments": instrument}, timeout=15)
+        if resp.ok and resp.json().get("instruments"):
+            i = resp.json()["instruments"][0]
+            spec = (int(i.get("tradeUnitsPrecision", 0)), float(i.get("minimumTradeSize", 1)))
+            _SPEC_CACHE[instrument] = spec
+            return spec
+    except Exception as exc:
+        logger.warning(f"[oanda] instrument spec {instrument} error: {exc!r}")
+    return 0, 1.0
+
+
+def place_market_units(account_id: str, api_key: str, env_flag: str, instrument: str, units: float,
+                       precision: int = 0) -> bool:
+    """Market order for a signed number of units, no SL/TP (trend portfolio rebalancing).
+    Netting accounts reduce/close the opposite side first, so this moves the
+    position by exactly `units`."""
+    if units == 0:
+        return True
+    try:
+        resp = requests.post(
+            f"{_base(env_flag)}/v3/accounts/{account_id}/orders",
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json={"order": {"type": "MARKET", "instrument": instrument,
+                            "units": f"{units:.{precision}f}",
+                            "timeInForce": "FOK", "positionFill": "DEFAULT"}},
+            timeout=20,
+        )
+        if resp.ok and resp.json().get("orderFillTransaction"):
+            logger.info(f"[oanda] {instrument} market {units:+} filled")
+            return True
+        reason = (resp.json().get("orderCancelTransaction") or {}).get("reason") if resp.ok else resp.text[:300]
+        logger.warning(f"[oanda] {instrument} market {units:+} not filled: {reason}")
+        return False
+    except Exception as exc:
+        logger.warning(f"[oanda] place_market_units exception: {exc!r}")
         return False
 
 

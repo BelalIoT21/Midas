@@ -45,7 +45,38 @@ RISK_PCT_BY_SYMBOL = {
     "NAS100":  float(os.getenv("RISK_PCT_NAS100", "0.01")),  # 1% per trade
 }
 
-# ── Opening Range Breakout (ORB) ───────────────────────────────────────────────
+# ── Which strategy Midas runs: "trend" (default) or "nowick" ───────────────────
+MIDAS_STRATEGY = os.getenv("MIDAS_STRATEGY", "trend").lower()
+
+# ── Trend-following portfolio (mt4/trend_trader.py, backtest_longhistory.py) ─────
+# instrument:mode — "long" = long or flat, "both" = long or short
+TREND_INSTRUMENTS = [
+    (x.split(":")[0].strip(), (x.split(":")[1] if ":" in x else "long").strip())
+    for x in os.getenv(
+        "TREND_INSTRUMENTS",
+        "SPX500_USD:long,NAS100_USD:long,XAU_USD:long,USB10Y_USD:long,USD_JPY:both",
+    ).split(",") if x.strip()
+]
+TREND_TARGET_VOL    = float(os.getenv("TREND_TARGET_VOL", "0.10"))   # per market, before /N
+TREND_LOOKBACK_DAYS = int(os.getenv("TREND_LOOKBACK_DAYS", "252"))   # 12-month momentum
+TREND_VOL_DAYS      = int(os.getenv("TREND_VOL_DAYS", "60"))
+TREND_REBALANCE     = os.getenv("TREND_REBALANCE", "monthly")        # monthly | weekly
+TREND_MAX_LEVERAGE  = float(os.getenv("TREND_MAX_LEVERAGE", "3.0"))   # total exposure cap × NAV
+TREND_MIN_CHANGE    = float(os.getenv("TREND_MIN_CHANGE", "0.20"))    # don't trade <20% position changes
+TREND_ALLOW_LIVE    = os.getenv("TREND_ALLOW_LIVE", "false").lower() == "true"
+
+# ── No-Wick Candle strategy (MIDAS_STRATEGY=nowick; backtested negative, see README) ───────────────────
+# See signals/nowick.py for the rules and backtest_nowick.py to re-test them.
+NOWICK_SYMBOLS = [s.strip() for s in os.getenv(
+    "NOWICK_SYMBOLS", "EUR/USD,GBP/USD,USD/JPY,AUD/USD,GBP/JPY,AUD/JPY").split(",") if s.strip()]
+NOWICK_RISK_PCT          = float(os.getenv("NOWICK_RISK_PCT", "0.01"))   # 1% of balance per trade
+NOWICK_MAX_OPEN          = int(os.getenv("NOWICK_MAX_OPEN", "3"))        # max simultaneous trades
+NOWICK_DAILY_MAX_LOSSES  = int(os.getenv("NOWICK_DAILY_MAX_LOSSES", "3"))  # rotation rule: worst day = 3 losses
+NOWICK_DAILY_MAX_WINS    = int(os.getenv("NOWICK_DAILY_MAX_WINS", "6"))    # rotation rule: best day = 6 wins
+NOWICK_NEWS_FILTER       = os.getenv("NOWICK_NEWS_FILTER", "true").lower() == "true"
+NOWICK_MANAGE            = os.getenv("NOWICK_MANAGE", "both")   # none | sl_only | both (see signals/nowick.py)
+
+# ── Opening Range Breakout (ORB) — RETIRED 2026-11, kept for reference only ───────────────────────────────────────────────
 # Replaces the old all-day continuous scalper (2026-07-07): trades only once a
 # day, right at the NYSE cash open (9:30 AM ET / auto-adjusts for DST), on
 # XAU/USD + NAS100 + US30. Buy-stop above / sell-stop below the opening 1-min

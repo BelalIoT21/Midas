@@ -1,151 +1,148 @@
-# Midas — Opening Range Breakout Auto-Trader
+# Midas — OANDA Auto-Trader
 
-Automated trading bot for OANDA. Trades once a day at the NYSE cash open (9:30 AM ET) with a trailing
-stop-loss and no take-profit.
+Automated trading bot for OANDA, driven from Telegram. Pick the strategy with
+`MIDAS_STRATEGY`:
+
+| Value | Strategy | Status |
+|---|---|---|
+| `trend` (default) | Monthly trend-following portfolio | Backtested 1972-2026, practice-only by default |
+| `nowick` | No-wick candle forex scalper | Backtested **negative**, kept for reference |
+
+The old 9:30 ORB index strategy (`mt4/scalp_trader.py`, `backtest_orb.py`) is retired.
+
+## Trend Portfolio (default)
+
+Once a month, for each market: if it's up over the last 12 months, hold it;
+if not, get out (USD/JPY can also go short). Each market is sized to the same
+volatility (10%/yr, split across the markets), total exposure capped at 3×
+NAV. No stops or targets: the trend is the exit.
+
+Markets (`TREND_INSTRUMENTS`): S&P 500, Nasdaq 100, Gold, US 10Y T-Note
+(long or flat), USD/JPY (long or short).
+
+**Backtest** (`python backtest_longhistory.py`, 54 years of free public data,
+textbook settings, monthly):
+
+| | Sharpe | Worst drop | Worst year | 2008 |
+|---|---|---|---|---|
+| This basket, trend | 1.29 | 17% | -11% | +13% |
+| Same markets, always long | 1.11 | 23% | -17% | -4% |
+| 12-market trend (FX, commodities too) | 0.65 | 29% | -16% | +25% |
+| S&P 500 alone | 0.90 | 41% | -32% | -39% |
+
+Caveats: the basket was chosen after seeing results; trend following has been
+weak since 2010 outside crash years; OANDA overnight financing isn't modelled.
+Small accounts may be below OANDA's minimum size for the indices, which the
+bot reports rather than skipping silently.
+
+Refuses live accounts unless `TREND_ALLOW_LIVE=true`.
+
+```env
+MIDAS_STRATEGY=trend
+TREND_INSTRUMENTS=SPX500_USD:long,NAS100_USD:long,XAU_USD:long,USB10Y_USD:long,USD_JPY:both
+TREND_TARGET_VOL=0.10
+TREND_REBALANCE=monthly      # or weekly
+TREND_MAX_LEVERAGE=3.0
+TREND_ALLOW_LIVE=false
+```
+
+Telegram: `/trade` `/stop` `/status` `/signals` (trends, no orders)
+`/rebalance` (now) `/trades` `/strategy` `/account`.
+
+# No-Wick Candle strategy (`MIDAS_STRATEGY=nowick`)
 
 ## Strategy
 
-**Opening Range Breakout (ORB)**
+**No-wick candles**: a bullish candle that closed with no bottom wick, or a
+bearish one with no top wick. Price only moved one way after the open, leaving
+an imbalance it tends to come back to.
 
-1. Reference candle is the one before the bell's own candle (9:28:00-9:28:59 ET, not 9:29:00-9:29:59)
-   — it closes a full 30s+ ahead of 9:30, so brackets are sized and resting at OANDA before the
-   open instead of being decided in a race against the opening burst
-2. Places a **buy-stop** above that candle's high and a **sell-stop** below its low, on NAS100 +
-   US30 simultaneously, offset by each symbol's own buffer (auto-tuned daily, not a flat value —
-   see [Live Auto-Tuning](#live-auto-tuning))
-3. Whichever side triggers first **cancels the other** — at most one trade per symbol per day
-4. Initial SL = **the opposite side of the opening range** (classic ORB stop placement)
-5. **No take-profit** — exits are checkpoint-trail only:
-   - Move SL to **breakeven** once price reaches `BREAKEVEN_PCT` of initial risk — set above
-     the first checkpoint so a trade clears checkpoint 1 before the safety net can trigger,
-     instead of snapping to flat on the first post-fill tick and giving winners no room to
-     develop
-   - Beyond that, SL locks to the last-passed **`CHECKPOINT_PCT`×R checkpoint**, moved only
-     once price gives back part of a checkpoint's distance from peak. That giveback fraction
-     widens the further a trade has run, so proven trends get real room instead of every
-     winner being clipped at the same tiny pullback
-   - Breakeven/checkpoint SL levels include a live spread buffer so hitting them actually
-     realizes the profit they claim instead of losing it to the round-trip spread
-   - A hard £-denominated ceiling caps how much unrealized profit can slip away from peak
-     regardless of position size
-6. Any bracket still unfilled after 15 minutes is cancelled (also backed by a GTD expiry on
-   the order itself, in case the bot process dies mid-window) — no re-entries, nothing outside
-   the open window
-7. Up to 2 trades a day (one per symbol), all at the same fixed time
+1. Every 15 minutes, for each pair, check the candle that just closed on
+   **1H → 30m → 15m** (higher timeframe wins).
+2. **Trend filter** (bodies only, every small pivot): internal trend = the most
+   recent break of structure on that timeframe; external trend = the 4H.
+   Aligned → 1 BOS is enough. Against the 4H → needs 2 BOS in a row.
+3. **Entry**: limit order on the flat side of the candle. If it sits in the
+   lower half of the current leg (Gann box on closes), enter one Gann level
+   earlier (pre-entry). Must be tapped within **9 candles** or OANDA expires it.
+4. **SL** beyond the last swing (structure) + 1 pip. **TP 1:1**, pulled in to
+   unbroken opposing structure if 1:1 would have to break through it.
+5. **Management** (`NOWICK_MANAGE`): opposite no-wick closes while in profit →
+   SL to breakeven; while in drawdown → TP to breakeven (`both`, default, as
+   taught). `sl_only` / `none` also available.
+6. **Skips**: conflicting no-wicks, late trends (>4 BOS), SL under 9 or over
+   30 pips, NY open (08:00-10:00 ET), late NY and first 3h of Asia (15:00-22:00
+   ET), red-folder news ±1h (ForexFactory feed, fails open), Friday after 16:00
+   ET (open trades are closed before the weekend).
+7. **Risk**: 1% per trade, max 3 open, one per pair. Done for the day after 3
+   losses or 6 wins (single-account version of the 3-account rotation rule).
 
-## Symbols
+Signal logic lives in `signals/nowick.py` and is shared by the live trader and
+the backtester, so both make identical decisions on the same candles.
 
-| Symbol | Status |
-|--------|--------|
-| NAS100 | Live |
-| US30 | Live |
-| XAU/USD | **Paused** (2026-09-14) — consistent net loser across every backtest window tested; re-add once a walk-forward run clears the same gate NAS100/US30 pass |
+## Pairs
 
-## Live Auto-Tuning
-
-`mt4/auto_tuner.py` runs daily (22:15 UTC), walk-forward validating each symbol's entry buffer
-and exit-trail parameters (`buffer`, `checkpoint_pct`, `pullback_frac`) against real OANDA
-history — fits on a rolling window, only applies a candidate if it also holds up on data it
-wasn't fitted on. Live values are per-symbol, persisted in `data/tuned_params.json`, and read
-by both the live trader and `backtest_orb.py` (so a backtest reflects whatever's actually
-trading, not stale constants). `BREAKEVEN_PCT`/`CHECKPOINT_PCT`/`PULLBACK_FRAC` in
-`mt4/scalp_trader.py` and `ORB_BUFFER_BY_SYMBOL` in `config.py` are just the seed defaults for
-a symbol's first run, not what's live once the tuner has adjusted it.
+EUR/USD, GBP/USD, USD/JPY, AUD/USD, GBP/JPY, AUD/JPY (override with
+`NOWICK_SYMBOLS`). No gold, per the strategy.
 
 ## Backtest
 
-Buffer size, SL distance, and the checkpoint-trail parameters have all been swept against a
-year+ of S5-resolution data over the project's history — see git log / inline comments in
-`mt4/scalp_trader.py` and `backtest_orb.py` for the numbers behind each tuned value. Because
-buffers are now auto-tuned per symbol and change over time, there's no single fixed "backtest
-result" to quote here — run the command below for current numbers against live parameters.
-
-Run: `python backtest_orb.py --start 2025-07-06 --end 2026-09-15 --s5 --breakdown`
-
-A prior-day trend/bias filter (only arm the side agreeing with yesterday's daily candle
-direction) was tried 2026-09-14 and reverted 2026-09-15 after one live day: a single close-
-vs-open reading proved too noisy a signal to gate out an entire side (see git log). The
-filter's backtest code is still in `backtest_orb.py`, opt-in via `--trend-filter` (default
-off, matching live), in case a stronger-signal version is worth testing later.
-
-## Setup
-
-### Environment Variables
-
-```env
-TELEGRAM_BOT_TOKEN=your_telegram_bot_token
-OANDA_API_KEY=your_oanda_api_key
-OANDA_ACCOUNT_ID=your_account_id
-
-# Optional
-OANDA_PRACTICE=true        # true = practice account, false = live
-ORB_RISK_PCT=0.03          # 3% risk per trade, flat across symbols
-ORB_BUFFER_POINTS=3.0      # fallback stop offset for a symbol with no per-symbol buffer set
-ORB_BUFFER_XAU=4.0         # per-symbol seed buffer (see config.py's ORB_BUFFER_BY_SYMBOL) —
-ORB_BUFFER_NAS=9.0         # only used to seed mt4/tuned_params.py the first time; the
-ORB_BUFFER_US30=37.0       # auto-tuner owns these values after that
-ORB_WINDOW_MINUTES=15      # cancel unfilled brackets after this long
-```
-
-### Run
-
 ```bash
-python main.py
+python backtest_nowick.py --days 365                        # pulls OANDA history
+python backtest_nowick.py --cache-only --start 2024-03-01   # cached parquet only
+python backtest_nowick.py --sweep                           # parameter sweep
 ```
 
-### Backtest
+Fills/exits are replayed on 5m bars, conservatively (SL wins a bar that touches
+both, no TP on the fill bar) with typical OANDA spread charged per trade.
 
-```bash
-# Full year, S5-resolution fills (matches live placement latency)
-python backtest_orb.py --start 2025-07-06 --end 2026-09-15 --s5
+**Results so far (Nov 2026, EUR/USD + GBP/USD only, the pairs with cached data):**
 
-# Last 30 days
-python backtest_orb.py --days 30 --s5
+| Window | Trades | TP / SL / BE | Net | PF |
+|---|---|---|---|---|
+| Mar 2024 – Jun 2025 | 468 | 168 / 107 / 186 | -2.7R | 0.98 |
+| Jul 2025 – May 2026 | 365 | 137 / 121 / 97 | -32.9R | 0.78 |
 
-# Custom range, with weekday/symbol breakdown
-python backtest_orb.py --start 2026-06-01 --end 2026-06-30 --s5 --breakdown
-```
+None of the 72 parameter combinations tested was profitable on the
+Jul 2025 – May 2026 window. Re-run on all six pairs with fresh OANDA data
+before trusting it with real money.
 
 ## Telegram Commands
 
 | Command | Description |
 |---------|-------------|
-| `/trade` | Start ORB auto-trader |
-| `/fireorb` | Manually fire test ORB stop orders (3% off market, auto-expire in 15m) |
-| `/stop` | Stop auto-trader |
-| `/status` | Current status and open trades |
-| `/trades` | Last 10 trades (ORB-era only, Jul 8 2026+) |
-| `/stats` | Win rate and total P&L (ORB-era only, Jul 8 2026+) |
-| `/account` | OANDA balance and account info |
-| `/strategy` | How the ORB strategy works |
-| `/connect` | Link your OANDA account |
-| `/disconnect` | Unlink OANDA account |
-| `/help` | Show all commands |
+| `/trade` | Start the no-wick auto-trader |
+| `/stop` | Stop (pending orders cancelled, open trades keep SL/TP) |
+| `/status` | Pending setups, open trades, today's W/L, session |
+| `/news` | Red-folder news blocking trades in the next 48h |
+| `/trades` | Last 10 trades with R |
+| `/stats` | Win rate, P&L and total R |
+| `/account` | OANDA balance |
+| `/strategy` | The rules, with live settings |
+| `/connect` / `/disconnect` | Link / unlink OANDA |
 
-## OANDA Rollover Resilience
+## Setup
 
-OANDA briefly returns `401 Unauthorized` around its daily account rollover (~5pm New York time),
-even with a valid, non-expiring API token. `fetch_balance` and `fetch_all_open_trades` retry with
-backoff over ~2 minutes before treating it as a genuine auth failure — this absorbed a real
-incident where the rollover blip silently killed a full trading day. If a balance fetch still
-fails at market open after retries, the bot sends a one-time alert instead of retrying silently.
+```env
+TELEGRAM_BOT_TOKEN=...
+OANDA_API_KEY=...
+OANDA_ACCOUNT_ID=...
+OANDA_PRACTICE=true
 
-## Key Parameters
+# Optional
+NOWICK_SYMBOLS=EUR/USD,GBP/USD,USD/JPY,AUD/USD,GBP/JPY,AUD/JPY
+NOWICK_RISK_PCT=0.01
+NOWICK_MAX_OPEN=3
+NOWICK_DAILY_MAX_LOSSES=3
+NOWICK_DAILY_MAX_WINS=6
+NOWICK_NEWS_FILTER=true
+NOWICK_MANAGE=both          # both | sl_only | none
+```
 
-Per-symbol `buffer`/`checkpoint_pct`/`breakeven_pct`/`pullback_frac` are auto-tuned daily and
-live in `data/tuned_params.json` (see [Live Auto-Tuning](#live-auto-tuning)) — the values below
-are the seed defaults a symbol falls back to before it has any tuned state.
-
-| Parameter | Value | Effect |
-|-----------|-------|--------|
-| `ORB_RISK_PCT` | 0.03 | 3% risk per trade, flat across symbols |
-| `ORB_WINDOW_MINUTES` | 15 | Cancel unfilled brackets after this long |
-| `ORB_BUFFER_BY_SYMBOL` | XAU 4.0 / NAS100 9.0 / US30 37.0 | Seed stop offset from the opening candle's wick, per symbol |
-| `BREAKEVEN_PCT` | 0.25 | Move SL to entry after 25% of risk gained (above CHECKPOINT_PCT, so checkpoint 1 gets a chance first) |
-| `CHECKPOINT_PCT` | 0.25 | Lock SL to the last-passed 0.25R checkpoint |
-| `PULLBACK_FRAC` | 0.80 | Trail trigger at checkpoint 1: giveback fraction of one checkpoint from peak |
-| `PULLBACK_FRAC_STEPS` | `{2: 1.60, 3: 2.66}` | Giveback fraction from checkpoint 2 onward — widens as a trade proves itself |
-| `MAX_PULLBACK_GBP` | 100.0 | Hard ceiling on unrealized £ profit allowed to slip away from peak, regardless of position size |
+```bash
+python main.py
+python -m pytest tests/test_nowick_signal.py
+```
 
 ## Risk Warning
 
