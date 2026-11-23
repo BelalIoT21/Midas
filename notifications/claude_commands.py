@@ -30,6 +30,7 @@ HELP_BLOCK = (
     "/ask …       — ask Claude anything about the market or your account\n"
     "/ideas       — recent ideas and results\n"
     "/claudeauto  — hourly scans on/off\n"
+    "/positions   — open positions, tap to close\n"
 )
 
 
@@ -150,7 +151,69 @@ async def idea_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await q.message.reply_text(result, parse_mode="HTML")
 
 
+def _close_position(acct: dict, instrument: str) -> str:
+    """Close the whole OANDA position (long and short side), fractional units included."""
+    import requests
+    from mt4.trader import _base
+    a, k, e = acct["metaapi_account_id"], acct["password"], acct.get("server", "practice")
+    from mt4.trader import fetch_positions
+    pos = (fetch_positions(a, k, e) or {}).get(instrument)
+    if not pos or not pos["units"]:
+        return f"No open {instrument} position on <code>{a}</code>."
+    body = {"longUnits": "ALL"} if pos["units"] > 0 else {"shortUnits": "ALL"}
+    try:
+        r = requests.put(f"{_base(e)}/v3/accounts/{a}/positions/{instrument}/close",
+                         headers={"Authorization": f"Bearer {k}", "Content-Type": "application/json"},
+                         json=body, timeout=20)
+        data = r.json() if r.content else {}
+        fill = data.get("longOrderFillTransaction") or data.get("shortOrderFillTransaction")
+        if r.ok and fill:
+            return (f"✅ Closed {instrument} ({pos['units']:+g} units) @ {fill.get('price')}  "
+                    f"P&L {float(fill.get('pl') or 0):+,.2f}")
+        reason = ((data.get("longOrderCancelTransaction") or data.get("shortOrderCancelTransaction") or {})
+                  .get("reason") or data.get("errorMessage") or r.text[:200])
+        return f"❌ OANDA didn't close it: {reason}"
+    except Exception as exc:
+        return f"❌ Close failed: {exc!r}"
+
+
+async def positions_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/positions — every open OANDA position, each with a Close button."""
+    acct = get_oanda_account(str(update.effective_chat.id))
+    if not acct:
+        await update.message.reply_text("Link an account with /connect first.")
+        return
+    from mt4.trader import fetch_positions
+    from notifications.bot import send_buttons_to
+    pos = await asyncio.to_thread(fetch_positions, acct["metaapi_account_id"], acct["password"],
+                                  acct.get("server", "practice"))
+    if not pos:
+        await update.message.reply_text("No open positions on OANDA.")
+        return
+    lines = [f"📂 <b>Open positions</b> on <code>{acct['metaapi_account_id']}</code>"]
+    buttons = []
+    for ins, p in pos.items():
+        lines.append(f"• {ins.replace('_', '/')}: {p['units']:+g} units  P&L {p['upl']:+,.2f}")
+        buttons.append([(f"Close {ins.replace('_', '/')}", f"cp:{ins}")])
+    send_buttons_to(str(update.effective_chat.id), "\n".join(lines), buttons)
+
+
+async def close_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    chat_id = str(q.message.chat.id)
+    instrument = q.data.split(":", 1)[1]
+    acct = get_oanda_account(chat_id)
+    if not acct:
+        await q.answer("No OANDA account linked.")
+        return
+    await q.answer("Closing...")
+    result = await asyncio.to_thread(_close_position, dict(acct), instrument)
+    await q.message.reply_text(result, parse_mode="HTML")
+
+
 def register(app) -> None:
+    app.add_handler(CommandHandler("positions", positions_cmd))
+    app.add_handler(CallbackQueryHandler(close_button, pattern=r"^cp:[A-Z0-9_]+$"))
     app.add_handler(CommandHandler("claude", claude_cmd))
     app.add_handler(CommandHandler("ask", ask_cmd))
     app.add_handler(CommandHandler("ideas", ideas_cmd))
@@ -164,6 +227,7 @@ CLAUDE_ONLY_COMMANDS = [
     BotCommand("claude",     "Claude scans the charts for trades"),
     BotCommand("ideas",      "Claude trades and live OANDA status"),
     BotCommand("ask",        "Ask Claude about the market"),
+    BotCommand("positions",  "Open OANDA positions with Close buttons"),
     BotCommand("trade",      "Turn hourly Claude scans on"),
     BotCommand("stop",       "Turn hourly Claude scans off"),
     BotCommand("account",    "OANDA balance"),
