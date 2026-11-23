@@ -21,8 +21,11 @@ from datetime import datetime, timezone
 from config import (
     DATA_DIR, CLAUDE_INSTRUMENTS, CLAUDE_AUTO, CLAUDE_SCAN_MINUTES, CLAUDE_RISK_PCT, CLAUDE_MIN_RR,
     CLAUDE_MAX_OPEN, CLAUDE_MAX_PER_DAY, CLAUDE_DAILY_LOSS_PCT, CLAUDE_IDEA_TTL_MIN, CLAUDE_SIM_HOURS,
-    CLAUDE_ALLOW_LIVE, CLAUDE_BLOCK_NEGATIVE, TREND_INSTRUMENTS,
+    CLAUDE_ALLOW_LIVE, CLAUDE_BLOCK_NEGATIVE, TREND_INSTRUMENTS, MIDAS_STRATEGY,
 )
+
+# Only keep clear of the trend portfolio's markets when it's actually running
+_TREND_BLOCK = set() if MIDAS_STRATEGY == "claude" else {i for i, _ in TREND_INSTRUMENTS}
 
 logger = logging.getLogger(__name__)
 UTC = timezone.utc
@@ -92,7 +95,7 @@ def check_idea(idea: dict, price: float, atr_h1: float, spread: float | None,
                min_rr: float = CLAUDE_MIN_RR, blocked: set[str] | None = None) -> tuple[bool, str, dict]:
     """trader-risk for one proposal. Re-anchors the entry to the live price
     (it's a market order) and re-measures R from there."""
-    blocked = blocked if blocked is not None else {i for i, _ in TREND_INSTRUMENTS}
+    blocked = blocked if blocked is not None else _TREND_BLOCK
     if idea["instrument"] in blocked:
         return False, "instrument is held by the trend portfolio", idea
     long_ = idea["side"] == "BUY"
@@ -180,7 +183,7 @@ def scan(chat_id: str, acct: dict, notify, send_buttons, manual: bool = False) -
                        f"{CLAUDE_DAILY_LOSS_PCT * 100:g}% daily loss limit.")
             return
 
-        instruments = [i for i in CLAUDE_INSTRUMENTS if i not in {t for t, _ in TREND_INSTRUMENTS}]
+        instruments = [i for i in CLAUDE_INSTRUMENTS if i not in _TREND_BLOCK]
         snaps = [s for s in (market.snapshot(i, key, env) for i in instruments) if s]
         if not snaps:
             notify("⚠️ Claude scan: couldn't read any charts from OANDA.")

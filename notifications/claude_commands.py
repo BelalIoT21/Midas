@@ -156,3 +156,46 @@ def register(app) -> None:
     app.add_handler(CommandHandler("ideas", ideas_cmd))
     app.add_handler(CommandHandler("claudeauto", claudeauto_cmd))
     app.add_handler(CallbackQueryHandler(idea_button, pattern=r"^cl:(ok|no):\d+$"))
+
+
+# ── Claude-only mode (MIDAS_STRATEGY=claude): Claude is the whole bot ─────────
+
+CLAUDE_ONLY_COMMANDS = [
+    BotCommand("claude",     "Claude scans the charts for trades"),
+    BotCommand("ideas",      "Claude trades and live OANDA status"),
+    BotCommand("ask",        "Ask Claude about the market"),
+    BotCommand("trade",      "Turn hourly Claude scans on"),
+    BotCommand("stop",       "Turn hourly Claude scans off"),
+    BotCommand("account",    "OANDA balance"),
+    BotCommand("connect",    "Link your OANDA account"),
+    BotCommand("disconnect", "Unlink OANDA account"),
+    BotCommand("help",       "Show all commands"),
+]
+
+
+async def only_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    from config import CLAUDE_SCAN_MINUTES, CLAUDE_RISK_PCT, CLAUDE_MIN_RR
+    from db.store import add_subscriber
+    add_subscriber(str(update.effective_chat.id))
+    await update.message.reply_text(
+        "🥇 <b>Midas — Claude trader</b>\n"
+        f"{'━'*32}\n\n"
+        f"Every {CLAUDE_SCAN_MINUTES} min Claude reads the charts and sends trade ideas. "
+        f"Each one risks {CLAUDE_RISK_PCT * 100:g}% with at least {CLAUDE_MIN_RR:g}R reward, "
+        "with stop and target on OANDA. Nothing is placed unless you tap ✅.\n\n"
+        + HELP_BLOCK +
+        "/trade       — hourly scans on\n"
+        "/stop        — hourly scans off (open trades keep their SL/TP)\n\n"
+        "🔗 /account  /connect  /disconnect",
+        parse_mode="HTML",
+    )
+
+
+async def only_trade(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    context.args = ["on"]
+    await claudeauto_cmd(update, context)
+
+
+async def only_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    context.args = ["off"]
+    await claudeauto_cmd(update, context)

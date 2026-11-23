@@ -52,8 +52,10 @@ def main() -> None:
         deploy_all_accounts(account_ids)
         print(f"[midas] Deploying {len(account_ids)} OANDA account(s)...")
 
-    if accounts:
-        from config import MIDAS_STRATEGY
+    from config import MIDAS_STRATEGY
+    if accounts and MIDAS_STRATEGY == "claude":
+        print("[midas] Claude-only mode: trend / no-wick traders not started")
+    elif accounts:
         for acct in accounts:
             chat_id = str(acct["chat_id"])
             notify = lambda msg, cid=chat_id: send_text_to(cid, msg)
