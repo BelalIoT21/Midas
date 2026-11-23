@@ -59,9 +59,30 @@ def snapshot(instrument: str, api_key: str, env: str) -> dict | None:
         return None
     text = "\n".join([
         f"=== {instrument} ===",
-        summarize(h4, "4H", 12),
-        summarize(h1, "1H", 16),
-        summarize(m15, "15m", 16),
+        summarize(h4, "4H", 8),
+        summarize(h1, "1H", 12),
+        summarize(m15, "15m", 12),
     ])
     return {"instrument": instrument, "price": float(m15["close"].iloc[-1]),
-            "atr_h1": atr(h1), "text": text}
+            "atr_h1": atr(h1), "text": text, "why": hot_reasons(h1, m15)}
+
+
+def hot_reasons(h1: pd.DataFrame, m15: pd.DataFrame) -> list[str]:
+    """Free Python pre-screen: is anything happening that's worth paying Claude to read?"""
+    a = atr(h1)
+    prior = h1.iloc[-21:-1]
+    hi, lo = float(prior["high"].max()), float(prior["low"].min())
+    c1, c15 = float(h1["close"].iloc[-1]), float(m15["close"].iloc[-1])
+    rsi = _rsi(h1["close"])
+    why = []
+    if c1 > hi or c15 > hi:
+        why.append("closed above 20-bar 1H high")
+    elif c1 < lo or c15 < lo:
+        why.append("closed below 20-bar 1H low")
+    elif hi - c15 <= 0.3 * a:
+        why.append("pressing the 1H range high")
+    elif c15 - lo <= 0.3 * a:
+        why.append("pressing the 1H range low")
+    if rsi >= 70 or rsi <= 30:
+        why.append(f"1H RSI {rsi:.0f}")
+    return why

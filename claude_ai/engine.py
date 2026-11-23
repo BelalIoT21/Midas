@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from config import (
     DATA_DIR, CLAUDE_INSTRUMENTS, CLAUDE_AUTO, CLAUDE_SCAN_MINUTES, CLAUDE_RISK_PCT, CLAUDE_MIN_RR,
     CLAUDE_MAX_OPEN, CLAUDE_MAX_PER_DAY, CLAUDE_DAILY_LOSS_PCT, CLAUDE_IDEA_TTL_MIN, CLAUDE_SIM_HOURS,
-    CLAUDE_ALLOW_LIVE, CLAUDE_BLOCK_NEGATIVE, TREND_INSTRUMENTS, MIDAS_STRATEGY,
+    CLAUDE_ALLOW_LIVE, CLAUDE_BLOCK_NEGATIVE, CLAUDE_SESSION_UTC, TREND_INSTRUMENTS, MIDAS_STRATEGY,
 )
 
 # Only keep clear of the trend portfolio's markets when it's actually running
@@ -153,13 +153,22 @@ def market_open(now: datetime | None = None) -> bool:
     return True
 
 
+def in_session(now: datetime | None = None) -> bool:
+    now = now or datetime.now(UTC)
+    try:
+        a, b = (int(x) for x in CLAUDE_SESSION_UTC.split("-"))
+    except ValueError:
+        return True
+    return a <= now.hour < b if a <= b else (now.hour >= a or now.hour < b)
+
+
 def _live_blocked(acct: dict) -> bool:
     return acct.get("server") == "live" and not CLAUDE_ALLOW_LIVE
 
 
 # ── Scan ──────────────────────────────────────────────────────────────────────
 
-def scan(chat_id: str, acct: dict, notify, send_buttons, manual: bool = False) -> None:
+def scan(chat_id: str, acct: dict, notify, send_buttons, manual: bool = False, force: bool = False) -> None:
     """Run one Claude scan for this account and push any passing ideas to Telegram."""
     from claude_ai import analyst, market, sim
     from data.oanda_candles import fetch_candles
@@ -186,8 +195,16 @@ def scan(chat_id: str, acct: dict, notify, send_buttons, manual: bool = False) -
         instruments = [i for i in CLAUDE_INSTRUMENTS if i not in _TREND_BLOCK]
         snaps = [s for s in (market.snapshot(i, key, env) for i in instruments) if s]
         if not snaps:
-            notify("⚠️ Claude scan: couldn't read any charts from OANDA.")
+            if manual:
+                notify("⚠️ Claude scan: couldn't read any charts from OANDA.")
             return
+        if not force:
+            snaps = [s for s in snaps if s["why"]]
+            if not snaps:          # nothing moving → don't pay for a Claude call
+                if manual:
+                    notify("😴 Nothing near a breakout or stretched right now, so I didn't ask Claude "
+                           "(saves credit). /claude all forces a full read.")
+                return
         open_now = _rows("chat_id=? AND status='open'", (chat_id,))
         note = (f"UTC time {datetime.now(UTC):%a %Y-%m-%d %H:%M}. Account NAV {nav or 0:,.2f}. "
                 f"Open Claude trades: {', '.join(r['instrument'] + ' ' + r['side'] for r in open_now) or 'none'} "
@@ -428,14 +445,21 @@ def _loop(stop_evt: threading.Event) -> None:
     last_scan: dict[str, float] = {}
     while not stop_evt.is_set():
         try:
+            from db.store import get_bot_state, set_bot_state
             for acct in get_oanda_accounts():
                 cid = str(acct["chat_id"])
+                if cid not in last_scan:          # survive redeploys: no instant scan on boot
+                    try:
+                        last_scan[cid] = float(get_bot_state(cid, "claude_last_scan") or 0)
+                    except ValueError:
+                        last_scan[cid] = 0.0
                 notify = lambda m, c=cid: send_text_to(c, m)
                 buttons = lambda m, b, c=cid: send_buttons_to(c, m, b)
                 _monitor(cid, acct, notify)
                 due = time.time() - last_scan.get(cid, 0) >= CLAUDE_SCAN_MINUTES * 60
-                if due and ANTHROPIC_API_KEY and market_open() and auto_enabled(cid):
+                if due and ANTHROPIC_API_KEY and market_open() and in_session() and auto_enabled(cid):
                     last_scan[cid] = time.time()
+                    set_bot_state(cid, "claude_last_scan", str(last_scan[cid]))
                     scan(cid, acct, notify, buttons)
         except Exception as exc:
             logger.exception(f"[claude] loop error: {exc!r}")

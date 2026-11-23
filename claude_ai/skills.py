@@ -46,3 +46,14 @@ def installed() -> list[str]:
     if not SKILLS_DIR.exists():
         return []
     return sorted(p.parent.name for p in SKILLS_DIR.glob("trader-*/SKILL.md"))
+
+
+# Distilled from the five method skills above (~1/10 the tokens of the full SKILL.md
+# bodies). This is what the bot sends on every scan; the full text stays in
+# .claude/skills for Claude Code.
+COMPACT_METHOD = """Method (day-trader-skill, adapted):
+ENTRY: only on a CLOSED bar through the level (range high/low, 20-bar high/low, flag edge); a wick through is not an entry. Volume/momentum should confirm.
+EXIT: decide before entry. Stop where the setup is proven wrong (range midpoint or far side, swing low/high, or 1-2x ATR). Target in R, default 2R. Reject a stop too tight for the spread.
+ODDS: a plan is replayed against the instrument's own bars afterwards; coin-flip setups get dropped, so only send ones with a real edge.
+RISK: every trade has a stop; small fixed risk per trade; no revenge trades; no chasing a move that already ran.
+SIZE: done by the bot from your stop distance. Never widen a stop to fit."""
