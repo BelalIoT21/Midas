@@ -20,12 +20,12 @@ BACK = [B("⬅️ Back", callback_data="m:home")]
 KB_BUTTONS = {
     "🔍 Scan": "scan", "📂 Positions": "pos", "💡 Ideas": "ideas",
     "💬 Ask Claude": "ask", "⏯ Scans on/off": "auto", "💸 Cost": "cost",
-    "👤 Account": "acct", "🏠 Dashboard": "home",
+    "👤 Account": "acct",
 }
 REPLY_KB = ReplyKeyboardMarkup(
     [[KeyboardButton("🔍 Scan"), KeyboardButton("📂 Positions"), KeyboardButton("💡 Ideas")],
      [KeyboardButton("💬 Ask Claude"), KeyboardButton("⏯ Scans on/off"), KeyboardButton("💸 Cost")],
-     [KeyboardButton("👤 Account"), KeyboardButton("🏠 Dashboard")]],
+     [KeyboardButton("👤 Account")]],
     resize_keyboard=True, is_persistent=True, input_field_placeholder="Tap a button or ask Claude...")
 
 
@@ -218,13 +218,13 @@ def push_keyboard_once() -> None:
         return
     for acct in get_oanda_accounts():
         cid = str(acct["chat_id"])
-        if get_bot_state(cid, "reply_kb_v1") == "sent":
+        if get_bot_state(cid, "reply_kb_v2") == "sent":
             continue
         try:
             requests.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage", timeout=10, json={
                 "chat_id": cid, "text": "🥇 Midas menu is now under the message box 👇",
                 "reply_markup": REPLY_KB.to_dict()})
-            set_bot_state(cid, "reply_kb_v1", "sent")
+            set_bot_state(cid, "reply_kb_v2", "sent")
         except Exception as exc:
             logger.warning(f"[menu] keyboard push to {cid} failed: {exc!r}")
 

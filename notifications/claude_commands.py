@@ -247,10 +247,8 @@ def register(app) -> None:
 
 # ── Claude-only mode (MIDAS_STRATEGY=claude): Claude is the whole bot ─────────
 
-CLAUDE_ONLY_COMMANDS = [          # everything else lives on the keyboard under the message box
-    BotCommand("start",   "Show the Midas keyboard"),
-    BotCommand("connect", "Link your OANDA account"),
-]
+# Empty on purpose: /start and /connect still work, but no "/" command menu is shown.
+CLAUDE_ONLY_COMMANDS: list = []
 
 
 async def only_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
