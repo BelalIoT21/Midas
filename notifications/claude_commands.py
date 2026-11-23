@@ -57,7 +57,11 @@ async def ask_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("Usage: /ask is EUR/USD trending today?")
         return
     acct = get_oanda_account(chat_id)
-    msg = await update.message.reply_text("🤖 Thinking...")
+    from config import MIDAS_STRATEGY
+    kb = None
+    if MIDAS_STRATEGY == "claude":
+        from notifications.claude_menu import REPLY_KB as kb
+    msg = await update.message.reply_text("🤖 Thinking...", reply_markup=kb)
 
     def _answer() -> str:
         from claude_ai import analyst, market, engine

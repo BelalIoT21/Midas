@@ -20,6 +20,19 @@ def _get_chat_ids() -> list[str]:
         return [str(TELEGRAM_CHAT_ID)] if TELEGRAM_CHAT_ID else []
 
 
+def _with_keyboard(payload: dict) -> dict:
+    """Claude mode: every plain message re-attaches the keyboard under the message
+    box, so it comes back by itself if the message that carried it gets deleted."""
+    try:
+        from config import MIDAS_STRATEGY
+        if MIDAS_STRATEGY == "claude":
+            from notifications.claude_menu import REPLY_KB
+            payload["reply_markup"] = REPLY_KB.to_dict()
+    except Exception:
+        pass
+    return payload
+
+
 def send_text(message: str) -> None:
     """Broadcast to all subscribers."""
     if not TELEGRAM_BOT_TOKEN:
@@ -41,7 +54,7 @@ def send_text_to(chat_id: str, message: str) -> None:
     try:
         resp = requests.post(
             f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
-            json={"chat_id": chat_id, "text": message, "parse_mode": "HTML"},
+            json=_with_keyboard({"chat_id": chat_id, "text": message, "parse_mode": "HTML"}),
             timeout=10,
         )
         if not resp.ok:
