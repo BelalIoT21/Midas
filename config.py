@@ -224,4 +224,9 @@ CLAUDE_IDEA_TTL_MIN  = int(os.getenv("CLAUDE_IDEA_TTL_MIN", "30"))    # Approve 
 CLAUDE_SIM_HOURS     = int(os.getenv("CLAUDE_SIM_HOURS", "24"))       # Time Machine horizon
 # Drop ideas whose Time Machine replays AND history both show negative expectancy
 CLAUDE_BLOCK_NEGATIVE = os.getenv("CLAUDE_BLOCK_NEGATIVE", "true").lower() == "true"
+# Cost control: Claude is only called when Python spots something worth a look
+# (breakout / near the 20-bar range edge / stretched RSI), and only in these UTC hours.
+CLAUDE_SESSION_UTC   = os.getenv("CLAUDE_SESSION_UTC", "7-20")       # London open → NY afternoon
+CLAUDE_PRICE_IN      = float(os.getenv("CLAUDE_PRICE_IN", "2"))       # $ per million input tokens
+CLAUDE_PRICE_OUT     = float(os.getenv("CLAUDE_PRICE_OUT", "10"))     # $ per million output tokens
 CLAUDE_ALLOW_LIVE    = os.getenv("CLAUDE_ALLOW_LIVE", "false").lower() == "true"

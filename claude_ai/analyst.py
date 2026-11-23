@@ -13,7 +13,7 @@ import re
 import requests
 
 from config import ANTHROPIC_API_KEY, CLAUDE_MODEL, CLAUDE_MIN_RR
-from claude_ai.skills import method_text
+from claude_ai.skills import COMPACT_METHOD
 
 logger = logging.getLogger(__name__)
 _URL = "https://api.anthropic.com/v1/messages"
@@ -23,7 +23,7 @@ class ClaudeError(RuntimeError):
     pass
 
 
-def _call(system: str, user: str, max_tokens: int = 2000) -> str:
+def _call(system: str, user: str, max_tokens: int = 1200, kind: str = "scan") -> str:
     if not ANTHROPIC_API_KEY:
         raise ClaudeError("ANTHROPIC_API_KEY is not set (add it in Railway → Variables)")
     resp = requests.post(
@@ -36,6 +36,11 @@ def _call(system: str, user: str, max_tokens: int = 2000) -> str:
     )
     if not resp.ok:
         raise ClaudeError(f"Claude API {resp.status_code}: {resp.text[:200]}")
+    try:
+        from claude_ai.usage import record
+        record(kind, resp.json().get("usage", {}))
+    except Exception:
+        logger.exception("[claude] usage log failed")
     return "".join(b.get("text", "") for b in resp.json().get("content", []) if b.get("type") == "text")
 
 
@@ -43,9 +48,7 @@ _SYSTEM = """You are the analyst inside Midas, a Telegram trading bot on an OAND
 (forex and CFDs, near 24h markets). You propose trades; a human approves or skips each one, \
 and Midas's own code re-checks risk, sizes the position and replays the odds before he sees it.
 
-Use the method from the day-trader-skill pack below. It was written for US stocks on Yahoo/Alpaca: \
-ignore its commands, file names, opening-bell and share-count details, and apply the method to \
-the OANDA bars you are given:
+Apply this method to the OANDA bars you are given:
 - A setup is only an entry once a bar has CLOSED through the level, not a wick poking through.
 - The stop goes where the setup has failed (structure, range midpoint/low, or ~1-2x ATR), never arbitrary.
 - The target is set in R before entry; at least {min_rr}R. Longs AND shorts are allowed here.
@@ -69,7 +72,7 @@ def _extract_json(text: str) -> dict:
 
 
 def propose(snapshots: list[dict], account_note: str) -> dict:
-    system = _SYSTEM.format(min_rr=CLAUDE_MIN_RR, method=method_text())
+    system = _SYSTEM.format(min_rr=CLAUDE_MIN_RR, method=COMPACT_METHOD)
     user = account_note + "\n\nCharts:\n\n" + "\n\n".join(s["text"] for s in snapshots)
     raw = _call(system, user)
     data = _extract_json(raw)
@@ -98,4 +101,4 @@ Approve button. Be honest about uncertainty; trading loses most people money."""
 
 
 def ask(question: str, context: str) -> str:
-    return _call(_ASK_SYSTEM, f"{context}\n\nQuestion: {question}", max_tokens=700).strip()
+    return _call(_ASK_SYSTEM, f"{context}\n\nQuestion: {question}", max_tokens=500, kind="ask").strip()

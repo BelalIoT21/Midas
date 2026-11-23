@@ -31,6 +31,7 @@ HELP_BLOCK = (
     "/ideas       — recent ideas and results\n"
     "/claudeauto  — hourly scans on/off\n"
     "/positions   — open positions, tap to close\n"
+    "/cost        — Claude spend today / this month\n"
 )
 
 
@@ -43,9 +44,10 @@ async def claude_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await update.message.reply_text("🤖 Claude is reading the charts, give it a minute...")
     from claude_ai import engine
     from notifications.bot import send_text_to, send_buttons_to
+    force = bool(context.args) and context.args[0].lower() == "all"
     await asyncio.to_thread(engine.scan, chat_id, dict(acct),
                             lambda m: send_text_to(chat_id, m),
-                            lambda m, b: send_buttons_to(chat_id, m, b), True)
+                            lambda m, b: send_buttons_to(chat_id, m, b), True, force)
 
 
 async def ask_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -211,7 +213,23 @@ async def close_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await q.message.reply_text(result, parse_mode="HTML")
 
 
+async def cost_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    from claude_ai import usage
+    from config import CLAUDE_SCAN_MINUTES, CLAUDE_SESSION_UTC
+    t, m = usage.spend(usage.today_start()), usage.spend(usage.month_start())
+    def _fmt(d):
+        parts = [f"{k} {v['calls']}× ${v['usd']:.2f}" for k, v in d["by_kind"].items()]
+        return f"<b>${d['usd']:.2f}</b> ({', '.join(parts) or 'no calls'})"
+    await update.message.reply_text(
+        "💸 <b>Claude spend (Midas only)</b>\n"
+        f"Today: {_fmt(t)}\nThis month: {_fmt(m)}\n\n"
+        f"Scans every {CLAUDE_SCAN_MINUTES} min, {CLAUDE_SESSION_UTC} UTC on weekdays, and only when "
+        "a market is near a breakout. Counted from this deploy's log, so older calls may be missing.",
+        parse_mode="HTML")
+
+
 def register(app) -> None:
+    app.add_handler(CommandHandler("cost", cost_cmd))
     app.add_handler(CommandHandler("positions", positions_cmd))
     app.add_handler(CallbackQueryHandler(close_button, pattern=r"^cp:[A-Z0-9_]+$"))
     app.add_handler(CommandHandler("claude", claude_cmd))
@@ -228,6 +246,7 @@ CLAUDE_ONLY_COMMANDS = [
     BotCommand("ideas",      "Claude trades and live OANDA status"),
     BotCommand("ask",        "Ask Claude about the market"),
     BotCommand("positions",  "Open OANDA positions with Close buttons"),
+    BotCommand("cost",       "What Claude has cost today / this month"),
     BotCommand("trade",      "Turn hourly Claude scans on"),
     BotCommand("stop",       "Turn hourly Claude scans off"),
     BotCommand("account",    "OANDA balance"),
