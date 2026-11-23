@@ -92,11 +92,17 @@ async def ideas_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("No Claude ideas yet. Try /claude.")
         return
     icon = {"pending": "⏳", "skipped": "❌", "expired": "⌛", "open": "▶️", "closed": "🏁", "failed": "⚠️"}
+    acct = get_oanda_account(str(update.effective_chat.id))
     lines = ["🤖 <b>Recent Claude ideas</b>", "━" * 28]
+    if acct:
+        lines.append(f"Account <code>{acct['metaapi_account_id']}</code> ({acct.get('server', 'practice')})")
     for r in rows:
         pnl = f"  P&L {r['pnl']:+,.2f}" if r["pnl"] is not None else ""
         lines.append(f"{icon.get(r['status'], '•')} #{r['id']} {r['instrument'].replace('_', '/')} {r['side']} "
                      f"({r['status']}){pnl}")
+        if r["trade_id"] and acct:
+            state = await asyncio.to_thread(engine.trade_state, dict(acct), r["trade_id"])
+            lines.append(f"    trade <code>{r['trade_id']}</code>: {state}")
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
 

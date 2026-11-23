@@ -337,7 +337,28 @@ def approve(idea_id: int, chat_id: str, acct: dict) -> str:
         return "❌ OANDA rejected the order (check Railway logs)."
     _update(idea_id, status="open", trade_id=str(trade_id), units=units_i, fill=fill or price)
     return (f"✅ <b>Placed #{idea_id}</b> {r['side']} {units_i:,} {_name(r['instrument'])} @ {_px(fill or price)}\n"
-            f"Stop {_px(r['stop'])}  •  Target {_px(r['target'])}  ({'LIVE' if env == 'live' else 'practice'})")
+            f"Stop {_px(r['stop'])}  •  Target {_px(r['target'])}  ({'LIVE' if env == 'live' else 'practice'})\n"
+            f"OANDA trade <code>{trade_id}</code> on account <code>{acct_id}</code>")
+
+
+def trade_state(acct: dict, trade_id: str) -> str:
+    """What OANDA itself says about a trade, for /ideas."""
+    import requests
+    from mt4.trader import _base
+    acct_id, key, env = _creds(acct)
+    try:
+        resp = requests.get(f"{_base(env)}/v3/accounts/{acct_id}/trades/{trade_id}",
+                            headers={"Authorization": f"Bearer {key}"}, timeout=10)
+        if resp.status_code == 404:
+            return "not found on this account"
+        if not resp.ok:
+            return f"OANDA error {resp.status_code}"
+        t = resp.json().get("trade", {})
+        if t.get("state") == "OPEN":
+            return f"OPEN on OANDA, P&L {float(t.get('unrealizedPL') or 0):+,.2f}"
+        return f"{t.get('state')} on OANDA, P&L {float(t.get('realizedPL') or 0):+,.2f}"
+    except Exception as exc:
+        return f"couldn't reach OANDA ({exc.__class__.__name__})"
 
 
 def _display_precision(acct_id: str, key: str, env: str, instrument: str) -> int:
