@@ -1,5 +1,5 @@
 """
-Midas — OANDA auto-trader (trend portfolio by default, no-wick optional)
+Midas — OANDA auto-trader (trend portfolio by default, no-wick optional) + Claude analyst
 """
 import logging
 import sys
@@ -29,10 +29,12 @@ logger = logging.getLogger(__name__)
 def _register_commands() -> None:
     try:
         commands = [{"command": c.command, "description": c.description} for c in BOT_COMMANDS]
-        resp = requests.post(
-            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/setMyCommands",
-            json={"commands": commands}, timeout=10,
-        )
+        if commands:
+            resp = requests.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/setMyCommands",
+                                 json={"commands": commands}, timeout=10)
+        else:   # Claude mode: no "/" menu at all; the keyboard is the interface
+            resp = requests.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/deleteMyCommands",
+                                 json={}, timeout=10)
         if resp.ok:
             print("[midas] Telegram commands registered.")
     except Exception as e:
@@ -52,8 +54,10 @@ def main() -> None:
         deploy_all_accounts(account_ids)
         print(f"[midas] Deploying {len(account_ids)} OANDA account(s)...")
 
-    if accounts:
-        from config import MIDAS_STRATEGY
+    from config import MIDAS_STRATEGY
+    if accounts and MIDAS_STRATEGY == "claude":
+        print("[midas] Claude-only mode: trend / no-wick traders not started")
+    elif accounts:
         for acct in accounts:
             chat_id = str(acct["chat_id"])
             notify = lambda msg, cid=chat_id: send_text_to(cid, msg)
@@ -71,6 +75,10 @@ def main() -> None:
             "🥇 <b>Midas — Online</b>\n"
             "No account linked yet. Use /connect to link your OANDA account."
         )
+
+    # Claude analyst: hourly scans → Telegram ideas with Approve/Skip, closes reported back
+    from claude_ai import engine as claude_engine
+    claude_engine.start_background()
 
     from apscheduler.schedulers.background import BackgroundScheduler
 

@@ -147,3 +147,30 @@ python -m pytest tests/test_nowick_signal.py
 ## Risk Warning
 
 Trading involves significant risk. Past backtest results do not guarantee future performance.
+
+## Claude analyst (trade ideas on Telegram)
+
+Claude reads the OANDA charts every hour and sends trade ideas to Telegram with
+**✅ Approve / ❌ Skip** buttons. Nothing is placed unless you tap Approve.
+
+It uses the method from the [day-trader-skill](https://github.com/Jakeschincariol/day-trader-skill)
+pack (MIT), vendored in `.claude/skills/trader-*`. The pack is built for US stocks
+on Yahoo/Alpaca, so the bot feeds Claude the method from the SKILL.md files and does
+the OANDA side itself:
+
+| skill | in Midas |
+| --- | --- |
+| trader-scanner / entry / exit | Claude reads 4H/1H/15m bars + ATR/EMA/RSI and proposes entry, stop, target (`claude_ai/analyst.py`) |
+| trader-risk | `engine.check_idea`: stop on the right side, ≥ CLAUDE_MIN_RR, survives the spread, not a trend-portfolio market; max open, max per day, daily loss limit |
+| trader-budget | `engine.size_units`: units that lose CLAUDE_RISK_PCT of NAV at the stop |
+| trader-timemachine | `claude_ai/sim.py`: 5,000 replays from the instrument's own 5-minute bars + every past start in the sample; ideas that lose on both are dropped |
+| trader-broker | Approve button → market order with SL/TP attached; practice-only unless CLAUDE_ALLOW_LIVE=true |
+
+Commands: `/claude` (scan now), `/ask …`, `/ideas`, `/claudeauto on|off`.
+When a Claude trade closes, the bot reports the P&L.
+
+Setup on Railway: add `ANTHROPIC_API_KEY` under Variables. Optional: `CLAUDE_MODEL`,
+`CLAUDE_INSTRUMENTS`, `CLAUDE_SCAN_MINUTES`, `CLAUDE_RISK_PCT` (see `.env.example`).
+Default markets avoid the trend portfolio's instruments because OANDA nets positions.
+
+Opening the repo in Claude Code also gives you the 11 skills as `/trader-scanner`, etc.
