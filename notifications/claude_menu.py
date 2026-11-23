@@ -191,17 +191,18 @@ async def kb_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         from claude_ai import engine
         on = not engine.auto_enabled(chat_id)
         engine.set_auto(chat_id, on)
-        await update.message.reply_text(f"🤖 Auto-scans <b>{'ON' if on else 'OFF'}</b>", parse_mode="HTML")
+        await update.message.reply_text(f"🤖 Auto-scans <b>{'ON' if on else 'OFF'}</b>", parse_mode="HTML",
+                                        reply_markup=REPLY_KB)
     elif action == "ask":
         context.user_data["awaiting_ask"] = True
         await update.message.reply_text("💬 Type your question for Claude (e.g. <i>how's gold looking?</i>)",
-                                        parse_mode="HTML")
+                                        parse_mode="HTML", reply_markup=REPLY_KB)
     elif action == "scan":
         acct = get_oanda_account(chat_id)
         if not acct:
             await update.message.reply_text("Link an account with /connect first.")
             return
-        await update.message.reply_text("🔍 Claude is reading the charts...")
+        await update.message.reply_text("🔍 Claude is reading the charts...", reply_markup=REPLY_KB)
         from claude_ai import engine
         from notifications.bot import send_text_to, send_buttons_to
         await asyncio.to_thread(engine.scan, chat_id, dict(acct),
@@ -218,13 +219,13 @@ def push_keyboard_once() -> None:
         return
     for acct in get_oanda_accounts():
         cid = str(acct["chat_id"])
-        if get_bot_state(cid, "reply_kb_v2") == "sent":
+        if get_bot_state(cid, "reply_kb_v3") == "sent":
             continue
         try:
             requests.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage", timeout=10, json={
                 "chat_id": cid, "text": "🥇 Midas menu is now under the message box 👇",
                 "reply_markup": REPLY_KB.to_dict()})
-            set_bot_state(cid, "reply_kb_v2", "sent")
+            set_bot_state(cid, "reply_kb_v3", "sent")
         except Exception as exc:
             logger.warning(f"[menu] keyboard push to {cid} failed: {exc!r}")
 
@@ -290,7 +291,6 @@ async def ask_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     from notifications.claude_commands import ask_cmd
     context.args = update.message.text.split()
     await ask_cmd(update, context)
-    await update.message.reply_text("⬅️ Menu", reply_markup=_kb([[B("🏠 Open menu", callback_data="m:home")]]))
 
 
 def register(app) -> None:
