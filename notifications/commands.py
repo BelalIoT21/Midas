@@ -85,6 +85,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/stats       — win rate, P&L and total R\n\n"
         f"🔗 <b>OANDA</b>\n"
         f"{oanda_block}\n\n"
+        + _CLAUDE_HELP + "\n"
         "ℹ️ <b>Strategy</b>\n"
         "/strategy    — the no-wick rules",
         parse_mode="HTML",
@@ -464,6 +465,7 @@ async def trend_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         "/trades     — last rebalance orders\n\n"
         "🔗 <b>OANDA</b>\n"
         "/account  /connect  /disconnect\n\n"
+        + _CLAUDE_HELP + "\n"
         "ℹ️ /strategy — how it works",
         parse_mode="HTML",
     )
@@ -605,6 +607,9 @@ from config import MIDAS_STRATEGY as _STRAT
 if _STRAT != "nowick":
     BOT_COMMANDS = TREND_BOT_COMMANDS
 
+from notifications.claude_commands import CLAUDE_BOT_COMMANDS, HELP_BLOCK as _CLAUDE_HELP
+BOT_COMMANDS = BOT_COMMANDS[:-1] + CLAUDE_BOT_COMMANDS + BOT_COMMANDS[-1:]
+
 
 # ── Build app ─────────────────────────────────────────────────────────────────
 
@@ -637,5 +642,8 @@ def build_app() -> Application:
         app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_handler(CommandHandler("disconnect", disconnect_cmd))
     app.add_handler(connect_conv)
+
+    from notifications import claude_commands
+    claude_commands.register(app)
 
     return app
