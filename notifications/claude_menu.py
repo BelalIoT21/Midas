@@ -165,9 +165,8 @@ async def menu_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     from db.store import add_subscriber
     chat_id = str(update.effective_chat.id)
     add_subscriber(chat_id)
-    await update.message.reply_text("🥇 Midas menu is under the message box 👇", reply_markup=REPLY_KB)
-    text, kb = await asyncio.to_thread(home_screen, chat_id)
-    await update.message.reply_text(text, parse_mode="HTML", reply_markup=kb)
+    text, _ = await asyncio.to_thread(home_screen, chat_id)
+    await update.message.reply_text(text, parse_mode="HTML", reply_markup=REPLY_KB)
 
 
 async def kb_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -219,13 +218,12 @@ def push_keyboard_once() -> None:
         return
     for acct in get_oanda_accounts():
         cid = str(acct["chat_id"])
-        if get_bot_state(cid, "reply_kb_v3") == "sent":
+        if get_bot_state(cid, "reply_kb_v4") == "sent":
             continue
         try:
             requests.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage", timeout=10, json={
-                "chat_id": cid, "text": "🥇 Midas menu is now under the message box 👇",
-                "reply_markup": REPLY_KB.to_dict()})
-            set_bot_state(cid, "reply_kb_v3", "sent")
+                "chat_id": cid, "text": "🥇 Midas is online", "reply_markup": REPLY_KB.to_dict()})
+            set_bot_state(cid, "reply_kb_v4", "sent")
         except Exception as exc:
             logger.warning(f"[menu] keyboard push to {cid} failed: {exc!r}")
 
