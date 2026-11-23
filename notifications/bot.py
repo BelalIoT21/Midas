@@ -48,3 +48,21 @@ def send_text_to(chat_id: str, message: str) -> None:
             logger.warning(f"[telegram] send to {chat_id} failed {resp.status_code}: {resp.text[:200]}")
     except Exception as exc:
         logger.warning(f"[telegram] send to {chat_id} exception: {exc!r}")
+
+
+def send_buttons_to(chat_id: str, message: str, buttons: list[list[tuple[str, str]]]) -> None:
+    """Send with an inline keyboard. buttons = rows of (label, callback_data)."""
+    if not TELEGRAM_BOT_TOKEN:
+        return
+    try:
+        resp = requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+            json={"chat_id": chat_id, "text": message, "parse_mode": "HTML",
+                  "reply_markup": {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in row]
+                                                       for row in buttons]}},
+            timeout=10,
+        )
+        if not resp.ok:
+            logger.warning(f"[telegram] buttons to {chat_id} failed {resp.status_code}: {resp.text[:200]}")
+    except Exception as exc:
+        logger.warning(f"[telegram] buttons to {chat_id} exception: {exc!r}")

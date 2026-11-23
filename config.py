@@ -199,3 +199,26 @@ ORB_DAILY_MAX_LOSS_R = float(os.getenv("ORB_DAILY_MAX_LOSS_R", "2.0")) # cancel 
 ORB_SKIP_NFP        = os.getenv("ORB_SKIP_NFP", "false").lower() == "true"
 # Extra no-trade dates (comma-separated YYYY-MM-DD), e.g. CPI mornings:
 ORB_SKIP_DATES      = {d.strip() for d in os.getenv("ORB_SKIP_DATES", "").split(",") if d.strip()}
+
+# ── Claude analyst (claude_ai/) ────────────────────────────────────────────────
+# Claude reads OANDA charts with the day-trader-skill method (.claude/skills/trader-*)
+# and sends trade ideas to Telegram with Approve / Skip buttons. Nothing is placed
+# without your tap. Practice accounts only unless CLAUDE_ALLOW_LIVE=true.
+ANTHROPIC_API_KEY    = os.getenv("ANTHROPIC_API_KEY", "")
+CLAUDE_MODEL         = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
+# Kept clear of TREND_INSTRUMENTS on purpose: OANDA nets positions per
+# instrument, so a Claude trade on a trend market would distort the rebalance.
+CLAUDE_INSTRUMENTS   = [s.strip() for s in os.getenv(
+    "CLAUDE_INSTRUMENTS", "EUR_USD,GBP_USD,AUD_USD,EUR_JPY,GBP_JPY,XAG_USD,US30_USD").split(",") if s.strip()]
+CLAUDE_AUTO          = os.getenv("CLAUDE_AUTO", "true").lower() == "true"   # scheduled scans on by default
+CLAUDE_SCAN_MINUTES  = int(os.getenv("CLAUDE_SCAN_MINUTES", "60"))
+CLAUDE_RISK_PCT      = float(os.getenv("CLAUDE_RISK_PCT", "0.005"))   # 0.5% of NAV lost if the stop hits
+CLAUDE_MIN_RR        = float(os.getenv("CLAUDE_MIN_RR", "1.5"))       # reward:risk floor
+CLAUDE_MAX_OPEN      = int(os.getenv("CLAUDE_MAX_OPEN", "3"))         # open Claude trades at once
+CLAUDE_MAX_PER_DAY   = int(os.getenv("CLAUDE_MAX_PER_DAY", "4"))      # approved trades per UTC day
+CLAUDE_DAILY_LOSS_PCT = float(os.getenv("CLAUDE_DAILY_LOSS_PCT", "0.02"))  # stop proposing after -2% realised today
+CLAUDE_IDEA_TTL_MIN  = int(os.getenv("CLAUDE_IDEA_TTL_MIN", "30"))    # Approve button expires after this
+CLAUDE_SIM_HOURS     = int(os.getenv("CLAUDE_SIM_HOURS", "24"))       # Time Machine horizon
+# Drop ideas whose Time Machine replays AND history both show negative expectancy
+CLAUDE_BLOCK_NEGATIVE = os.getenv("CLAUDE_BLOCK_NEGATIVE", "true").lower() == "true"
+CLAUDE_ALLOW_LIVE    = os.getenv("CLAUDE_ALLOW_LIVE", "false").lower() == "true"

@@ -1,5 +1,5 @@
 """
-Midas — OANDA auto-trader (trend portfolio by default, no-wick optional)
+Midas — OANDA auto-trader (trend portfolio by default, no-wick optional) + Claude analyst
 """
 import logging
 import sys
@@ -71,6 +71,10 @@ def main() -> None:
             "🥇 <b>Midas — Online</b>\n"
             "No account linked yet. Use /connect to link your OANDA account."
         )
+
+    # Claude analyst: hourly scans → Telegram ideas with Approve/Skip, closes reported back
+    from claude_ai import engine as claude_engine
+    claude_engine.start_background()
 
     from apscheduler.schedulers.background import BackgroundScheduler
 

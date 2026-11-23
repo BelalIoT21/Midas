@@ -1,0 +1,152 @@
+"""
+notifications/claude_commands.py — Telegram side of the Claude analyst.
+
+/claude            scan the charts now and send any trade ideas
+/ask <question>    ask Claude about the market or your account
+/claudeauto on|off hourly scans on or off
+/ideas             recent Claude ideas and how they went
+✅ / ❌ buttons     approve or skip an idea (the only way a Claude trade gets placed)
+"""
+import asyncio
+import logging
+
+from telegram import Update, BotCommand
+from telegram.ext import CallbackQueryHandler, CommandHandler, ContextTypes
+
+from db.store import get_oanda_account
+
+logger = logging.getLogger(__name__)
+
+CLAUDE_BOT_COMMANDS = [
+    BotCommand("claude",     "Claude scans the charts for trades"),
+    BotCommand("ask",        "Ask Claude about the market"),
+    BotCommand("ideas",      "Recent Claude trade ideas"),
+    BotCommand("claudeauto", "Hourly Claude scans on/off"),
+]
+
+HELP_BLOCK = (
+    "🤖 <b>Claude analyst</b>\n"
+    "/claude      — scan the charts now, ideas come with ✅/❌ buttons\n"
+    "/ask …       — ask Claude anything about the market or your account\n"
+    "/ideas       — recent ideas and results\n"
+    "/claudeauto  — hourly scans on/off\n"
+)
+
+
+async def claude_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = str(update.effective_chat.id)
+    acct = get_oanda_account(chat_id)
+    if not acct:
+        await update.message.reply_text("Link an account with /connect first.")
+        return
+    await update.message.reply_text("🤖 Claude is reading the charts, give it a minute...")
+    from claude_ai import engine
+    from notifications.bot import send_text_to, send_buttons_to
+    await asyncio.to_thread(engine.scan, chat_id, dict(acct),
+                            lambda m: send_text_to(chat_id, m),
+                            lambda m, b: send_buttons_to(chat_id, m, b), True)
+
+
+async def ask_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = str(update.effective_chat.id)
+    q = " ".join(context.args or []).strip()
+    if not q:
+        await update.message.reply_text("Usage: /ask is EUR/USD trending today?")
+        return
+    acct = get_oanda_account(chat_id)
+    msg = await update.message.reply_text("🤖 Thinking...")
+
+    def _answer() -> str:
+        from claude_ai import analyst, market, engine
+        from config import CLAUDE_INSTRUMENTS
+        ctx = []
+        if acct:
+            from mt4.trader import fetch_nav, fetch_positions
+            a, k, e = acct["metaapi_account_id"], acct["password"], acct.get("server", "practice")
+            ctx.append(f"Account ({e}): NAV {fetch_nav(a, k, e)}, positions {fetch_positions(a, k, e)}")
+            mentioned = [i for i in CLAUDE_INSTRUMENTS + ["XAU_USD", "USD_JPY", "NAS100_USD", "SPX500_USD"]
+                         if i.replace("_", "").lower() in q.replace("/", "").replace(" ", "").lower()
+                         or i.split("_")[0].lower() in q.lower().split()]
+            for i in mentioned[:2]:
+                s = market.snapshot(i, k, e)
+                if s:
+                    ctx.append(s["text"])
+            recent = engine.recent(chat_id, 5)
+            if recent:
+                ctx.append("Recent Claude ideas: " + "; ".join(
+                    f"#{r['id']} {r['instrument']} {r['side']} {r['status']} pnl={r['pnl']}" for r in recent))
+        return analyst.ask(q, "\n\n".join(ctx) or "No account linked.")
+
+    try:
+        ans = await asyncio.to_thread(_answer)
+    except Exception as exc:
+        ans = f"⚠️ {exc}"
+    await msg.edit_text(ans[:4000])
+
+
+async def ideas_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    from claude_ai import engine
+    engine.init_db()
+    rows = engine.recent(str(update.effective_chat.id), 10)
+    if not rows:
+        await update.message.reply_text("No Claude ideas yet. Try /claude.")
+        return
+    icon = {"pending": "⏳", "skipped": "❌", "expired": "⌛", "open": "▶️", "closed": "🏁", "failed": "⚠️"}
+    lines = ["🤖 <b>Recent Claude ideas</b>", "━" * 28]
+    for r in rows:
+        pnl = f"  P&L {r['pnl']:+,.2f}" if r["pnl"] is not None else ""
+        lines.append(f"{icon.get(r['status'], '•')} #{r['id']} {r['instrument'].replace('_', '/')} {r['side']} "
+                     f"({r['status']}){pnl}")
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
+async def claudeauto_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    from claude_ai import engine
+    from config import CLAUDE_SCAN_MINUTES
+    chat_id = str(update.effective_chat.id)
+    arg = (context.args[0].lower() if context.args else "")
+    if arg in ("on", "off"):
+        engine.set_auto(chat_id, arg == "on")
+    on = engine.auto_enabled(chat_id)
+    await update.message.reply_text(
+        f"Claude auto-scans: <b>{'ON' if on else 'OFF'}</b>"
+        + (f" (every {CLAUDE_SCAN_MINUTES} min while markets are open)" if on else "")
+        + "\n/claudeauto on  or  /claudeauto off", parse_mode="HTML")
+
+
+async def idea_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    chat_id = str(q.message.chat.id)
+    try:
+        _, action, idea_id = q.data.split(":")
+        idea_id = int(idea_id)
+    except ValueError:
+        await q.answer()
+        return
+    from claude_ai import engine
+    if action == "no":
+        result = engine.skip(idea_id, chat_id)
+    else:
+        acct = get_oanda_account(chat_id)
+        if not acct:
+            await q.answer("No OANDA account linked.")
+            return
+        await q.answer("Placing...")
+        result = await asyncio.to_thread(engine.approve, idea_id, chat_id, dict(acct))
+    try:
+        await q.answer()
+    except Exception:
+        pass
+    try:
+        await q.edit_message_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await q.message.reply_text(result, parse_mode="HTML")
+
+
+def register(app) -> None:
+    app.add_handler(CommandHandler("claude", claude_cmd))
+    app.add_handler(CommandHandler("ask", ask_cmd))
+    app.add_handler(CommandHandler("ideas", ideas_cmd))
+    app.add_handler(CommandHandler("claudeauto", claudeauto_cmd))
+    app.add_handler(CallbackQueryHandler(idea_button, pattern=r"^cl:(ok|no):\d+$"))
