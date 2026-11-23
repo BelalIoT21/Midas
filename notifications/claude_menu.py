@@ -8,13 +8,25 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 
-from telegram import InlineKeyboardButton as B, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardButton as B, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup, Update
 from telegram.ext import CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 from db.store import get_oanda_account
 
 logger = logging.getLogger(__name__)
 BACK = [B("⬅️ Back", callback_data="m:home")]
+
+# Persistent keyboard under the message box. Label → action.
+KB_BUTTONS = {
+    "🔍 Scan": "scan", "📂 Positions": "pos", "💡 Ideas": "ideas",
+    "💬 Ask Claude": "ask", "⏯ Scans on/off": "auto", "💸 Cost": "cost",
+    "👤 Account": "acct", "🏠 Dashboard": "home",
+}
+REPLY_KB = ReplyKeyboardMarkup(
+    [[KeyboardButton("🔍 Scan"), KeyboardButton("📂 Positions"), KeyboardButton("💡 Ideas")],
+     [KeyboardButton("💬 Ask Claude"), KeyboardButton("⏯ Scans on/off"), KeyboardButton("💸 Cost")],
+     [KeyboardButton("👤 Account"), KeyboardButton("🏠 Dashboard")]],
+    resize_keyboard=True, is_persistent=True, input_field_placeholder="Tap a button or ask Claude...")
 
 
 def _kb(rows) -> InlineKeyboardMarkup:
@@ -153,8 +165,59 @@ async def menu_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     from db.store import add_subscriber
     chat_id = str(update.effective_chat.id)
     add_subscriber(chat_id)
+    await update.message.reply_text("🥇 Midas menu is under the message box 👇", reply_markup=REPLY_KB)
     text, kb = await asyncio.to_thread(home_screen, chat_id)
     await update.message.reply_text(text, parse_mode="HTML", reply_markup=kb)
+
+
+async def kb_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """A tap on the keyboard under the message box."""
+    chat_id = str(update.effective_chat.id)
+    action = KB_BUTTONS.get(update.message.text.strip())
+    context.user_data.pop("awaiting_ask", None)
+    if action in SCREENS:
+        text, kb = await asyncio.to_thread(SCREENS[action], chat_id)
+        await update.message.reply_text(text, parse_mode="HTML", reply_markup=kb)
+    elif action == "auto":
+        from claude_ai import engine
+        on = not engine.auto_enabled(chat_id)
+        engine.set_auto(chat_id, on)
+        await update.message.reply_text(f"🤖 Auto-scans <b>{'ON' if on else 'OFF'}</b>", parse_mode="HTML")
+    elif action == "ask":
+        context.user_data["awaiting_ask"] = True
+        await update.message.reply_text("💬 Type your question for Claude (e.g. <i>how's gold looking?</i>)",
+                                        parse_mode="HTML")
+    elif action == "scan":
+        acct = get_oanda_account(chat_id)
+        if not acct:
+            await update.message.reply_text("Link an account with /connect first.")
+            return
+        await update.message.reply_text("🔍 Claude is reading the charts...")
+        from claude_ai import engine
+        from notifications.bot import send_text_to, send_buttons_to
+        await asyncio.to_thread(engine.scan, chat_id, dict(acct),
+                                lambda m: send_text_to(chat_id, m),
+                                lambda m, b: send_buttons_to(chat_id, m, b), True)
+
+
+def push_keyboard_once() -> None:
+    """After this deploy, give existing chats the keyboard once (no /start needed)."""
+    import requests
+    from config import TELEGRAM_BOT_TOKEN
+    from db.store import get_oanda_accounts, get_bot_state, set_bot_state
+    if not TELEGRAM_BOT_TOKEN:
+        return
+    for acct in get_oanda_accounts():
+        cid = str(acct["chat_id"])
+        if get_bot_state(cid, "reply_kb_v1") == "sent":
+            continue
+        try:
+            requests.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage", timeout=10, json={
+                "chat_id": cid, "text": "🥇 Midas menu is now under the message box 👇",
+                "reply_markup": REPLY_KB.to_dict()})
+            set_bot_state(cid, "reply_kb_v1", "sent")
+        except Exception as exc:
+            logger.warning(f"[menu] keyboard push to {cid} failed: {exc!r}")
 
 
 async def _show(q, fn, *args) -> None:
@@ -204,7 +267,7 @@ async def menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 async def ask_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Plain text after tapping 💬 Ask Claude goes to Claude."""
-    if not context.user_data.pop("awaiting_ask", False):
+    if update.message.text.strip() in KB_BUTTONS or not context.user_data.pop("awaiting_ask", False):
         return
     from notifications.claude_commands import ask_cmd
     context.args = update.message.text.split()
@@ -216,4 +279,7 @@ def register(app) -> None:
     for cmd in ("start", "menu", "help"):
         app.add_handler(CommandHandler(cmd, menu_cmd))
     app.add_handler(CallbackQueryHandler(menu_button, pattern=r"^m:"))
+    import re
+    app.add_handler(MessageHandler(
+        filters.TEXT & filters.Regex("^(" + "|".join(re.escape(k) for k in KB_BUTTONS) + ")$"), kb_button))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, ask_text), group=1)
