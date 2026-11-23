@@ -21,8 +21,11 @@ from datetime import datetime, timezone
 from config import (
     DATA_DIR, CLAUDE_INSTRUMENTS, CLAUDE_AUTO, CLAUDE_SCAN_MINUTES, CLAUDE_RISK_PCT, CLAUDE_MIN_RR,
     CLAUDE_MAX_OPEN, CLAUDE_MAX_PER_DAY, CLAUDE_DAILY_LOSS_PCT, CLAUDE_IDEA_TTL_MIN, CLAUDE_SIM_HOURS,
-    CLAUDE_ALLOW_LIVE, CLAUDE_BLOCK_NEGATIVE, TREND_INSTRUMENTS,
+    CLAUDE_ALLOW_LIVE, CLAUDE_BLOCK_NEGATIVE, TREND_INSTRUMENTS, MIDAS_STRATEGY,
 )
+
+# Only keep clear of the trend portfolio's markets when it's actually running
+_TREND_BLOCK = set() if MIDAS_STRATEGY == "claude" else {i for i, _ in TREND_INSTRUMENTS}
 
 logger = logging.getLogger(__name__)
 UTC = timezone.utc
@@ -92,7 +95,7 @@ def check_idea(idea: dict, price: float, atr_h1: float, spread: float | None,
                min_rr: float = CLAUDE_MIN_RR, blocked: set[str] | None = None) -> tuple[bool, str, dict]:
     """trader-risk for one proposal. Re-anchors the entry to the live price
     (it's a market order) and re-measures R from there."""
-    blocked = blocked if blocked is not None else {i for i, _ in TREND_INSTRUMENTS}
+    blocked = blocked if blocked is not None else _TREND_BLOCK
     if idea["instrument"] in blocked:
         return False, "instrument is held by the trend portfolio", idea
     long_ = idea["side"] == "BUY"
@@ -180,7 +183,7 @@ def scan(chat_id: str, acct: dict, notify, send_buttons, manual: bool = False) -
                        f"{CLAUDE_DAILY_LOSS_PCT * 100:g}% daily loss limit.")
             return
 
-        instruments = [i for i in CLAUDE_INSTRUMENTS if i not in {t for t, _ in TREND_INSTRUMENTS}]
+        instruments = [i for i in CLAUDE_INSTRUMENTS if i not in _TREND_BLOCK]
         snaps = [s for s in (market.snapshot(i, key, env) for i in instruments) if s]
         if not snaps:
             notify("⚠️ Claude scan: couldn't read any charts from OANDA.")
@@ -337,7 +340,28 @@ def approve(idea_id: int, chat_id: str, acct: dict) -> str:
         return "❌ OANDA rejected the order (check Railway logs)."
     _update(idea_id, status="open", trade_id=str(trade_id), units=units_i, fill=fill or price)
     return (f"✅ <b>Placed #{idea_id}</b> {r['side']} {units_i:,} {_name(r['instrument'])} @ {_px(fill or price)}\n"
-            f"Stop {_px(r['stop'])}  •  Target {_px(r['target'])}  ({'LIVE' if env == 'live' else 'practice'})")
+            f"Stop {_px(r['stop'])}  •  Target {_px(r['target'])}  ({'LIVE' if env == 'live' else 'practice'})\n"
+            f"OANDA trade <code>{trade_id}</code> on account <code>{acct_id}</code>")
+
+
+def trade_state(acct: dict, trade_id: str) -> str:
+    """What OANDA itself says about a trade, for /ideas."""
+    import requests
+    from mt4.trader import _base
+    acct_id, key, env = _creds(acct)
+    try:
+        resp = requests.get(f"{_base(env)}/v3/accounts/{acct_id}/trades/{trade_id}",
+                            headers={"Authorization": f"Bearer {key}"}, timeout=10)
+        if resp.status_code == 404:
+            return "not found on this account"
+        if not resp.ok:
+            return f"OANDA error {resp.status_code}"
+        t = resp.json().get("trade", {})
+        if t.get("state") == "OPEN":
+            return f"OPEN on OANDA, P&L {float(t.get('unrealizedPL') or 0):+,.2f}"
+        return f"{t.get('state')} on OANDA, P&L {float(t.get('realizedPL') or 0):+,.2f}"
+    except Exception as exc:
+        return f"couldn't reach OANDA ({exc.__class__.__name__})"
 
 
 def _display_precision(acct_id: str, key: str, env: str, instrument: str) -> int:

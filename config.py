@@ -45,8 +45,8 @@ RISK_PCT_BY_SYMBOL = {
     "NAS100":  float(os.getenv("RISK_PCT_NAS100", "0.01")),  # 1% per trade
 }
 
-# ── Which strategy Midas runs: "trend" (default) or "nowick" ───────────────────
-MIDAS_STRATEGY = os.getenv("MIDAS_STRATEGY", "trend").lower()
+# ── Which strategy Midas runs: "claude" (default, Claude ideas only), "trend" or "nowick" ──
+MIDAS_STRATEGY = os.getenv("MIDAS_STRATEGY", "claude").lower()
 
 # ── Trend-following portfolio (mt4/trend_trader.py, backtest_longhistory.py) ─────
 # instrument:mode — "long" = long or flat, "both" = long or short
@@ -209,7 +209,10 @@ CLAUDE_MODEL         = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
 # Kept clear of TREND_INSTRUMENTS on purpose: OANDA nets positions per
 # instrument, so a Claude trade on a trend market would distort the rebalance.
 CLAUDE_INSTRUMENTS   = [s.strip() for s in os.getenv(
-    "CLAUDE_INSTRUMENTS", "EUR_USD,GBP_USD,AUD_USD,EUR_JPY,GBP_JPY,XAG_USD,US30_USD").split(",") if s.strip()]
+    "CLAUDE_INSTRUMENTS",
+    "EUR_USD,GBP_USD,AUD_USD,USD_JPY,EUR_JPY,GBP_JPY,XAU_USD,XAG_USD,US30_USD,NAS100_USD"
+    if MIDAS_STRATEGY == "claude" else
+    "EUR_USD,GBP_USD,AUD_USD,EUR_JPY,GBP_JPY,XAG_USD,US30_USD").split(",") if s.strip()]
 CLAUDE_AUTO          = os.getenv("CLAUDE_AUTO", "true").lower() == "true"   # scheduled scans on by default
 CLAUDE_SCAN_MINUTES  = int(os.getenv("CLAUDE_SCAN_MINUTES", "60"))
 CLAUDE_RISK_PCT      = float(os.getenv("CLAUDE_RISK_PCT", "0.005"))   # 0.5% of NAV lost if the stop hits

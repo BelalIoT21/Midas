@@ -607,8 +607,9 @@ from config import MIDAS_STRATEGY as _STRAT
 if _STRAT != "nowick":
     BOT_COMMANDS = TREND_BOT_COMMANDS
 
-from notifications.claude_commands import CLAUDE_BOT_COMMANDS, HELP_BLOCK as _CLAUDE_HELP
-BOT_COMMANDS = BOT_COMMANDS[:-1] + CLAUDE_BOT_COMMANDS + BOT_COMMANDS[-1:]
+from notifications.claude_commands import CLAUDE_BOT_COMMANDS, CLAUDE_ONLY_COMMANDS, HELP_BLOCK as _CLAUDE_HELP
+BOT_COMMANDS = (CLAUDE_ONLY_COMMANDS if _STRAT == "claude"
+                else BOT_COMMANDS[:-1] + CLAUDE_BOT_COMMANDS + BOT_COMMANDS[-1:])
 
 
 # ── Build app ─────────────────────────────────────────────────────────────────
@@ -624,6 +625,16 @@ def build_app() -> Application:
         },
         fallbacks=[CommandHandler("cancel", connect_cancel)],
     )
+
+    if _STRAT == "claude":
+        from notifications import claude_commands as cc
+        for cmd, fn in (("start", cc.only_help), ("help", cc.only_help), ("trade", cc.only_trade),
+                        ("stop", cc.only_stop), ("status", cc.ideas_cmd), ("trades", cc.ideas_cmd),
+                        ("account", account_cmd), ("disconnect", disconnect_cmd)):
+            app.add_handler(CommandHandler(cmd, fn))
+        app.add_handler(connect_conv)
+        cc.register(app)
+        return app
 
     trend = _STRAT != "nowick"
     app.add_handler(CommandHandler("start",      trend_start if trend else start))
