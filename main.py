@@ -29,10 +29,12 @@ logger = logging.getLogger(__name__)
 def _register_commands() -> None:
     try:
         commands = [{"command": c.command, "description": c.description} for c in BOT_COMMANDS]
-        resp = requests.post(
-            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/setMyCommands",
-            json={"commands": commands}, timeout=10,
-        )
+        if commands:
+            resp = requests.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/setMyCommands",
+                                 json={"commands": commands}, timeout=10)
+        else:   # Claude mode: no "/" menu at all; the keyboard is the interface
+            resp = requests.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/deleteMyCommands",
+                                 json={}, timeout=10)
         if resp.ok:
             print("[midas] Telegram commands registered.")
     except Exception as e:
