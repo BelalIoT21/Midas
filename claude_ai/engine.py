@@ -475,4 +475,11 @@ def start_background() -> None:
     if not ANTHROPIC_API_KEY:
         logger.warning("[claude] ANTHROPIC_API_KEY not set: auto-scans off until it's added")
     threading.Thread(target=_loop, args=(_stop,), daemon=True, name="claude-analyst").start()
+    try:
+        from config import MIDAS_STRATEGY
+        if MIDAS_STRATEGY == "claude":
+            from notifications.claude_menu import push_keyboard_once
+            threading.Thread(target=push_keyboard_once, daemon=True).start()
+    except Exception as exc:
+        logger.warning(f"[claude] keyboard push skipped: {exc!r}")
     logger.info("[claude] analyst loop started")
