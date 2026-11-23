@@ -228,6 +228,12 @@ async def cost_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         parse_mode="HTML")
 
 
+def register_callbacks(app) -> None:
+    """Button handlers only (Claude-only mode has no slash commands besides /start, /connect)."""
+    app.add_handler(CallbackQueryHandler(close_button, pattern=r"^cp:[A-Z0-9_]+$"))
+    app.add_handler(CallbackQueryHandler(idea_button, pattern=r"^cl:(ok|no):\d+$"))
+
+
 def register(app) -> None:
     app.add_handler(CommandHandler("cost", cost_cmd))
     app.add_handler(CommandHandler("positions", positions_cmd))
@@ -241,19 +247,9 @@ def register(app) -> None:
 
 # ── Claude-only mode (MIDAS_STRATEGY=claude): Claude is the whole bot ─────────
 
-CLAUDE_ONLY_COMMANDS = [
-    BotCommand("menu",       "🏠 Open the Midas menu"),
-    BotCommand("claude",     "Claude scans the charts for trades"),
-    BotCommand("ideas",      "Claude trades and live OANDA status"),
-    BotCommand("ask",        "Ask Claude about the market"),
-    BotCommand("positions",  "Open OANDA positions with Close buttons"),
-    BotCommand("cost",       "What Claude has cost today / this month"),
-    BotCommand("trade",      "Turn hourly Claude scans on"),
-    BotCommand("stop",       "Turn hourly Claude scans off"),
-    BotCommand("account",    "OANDA balance"),
-    BotCommand("connect",    "Link your OANDA account"),
-    BotCommand("disconnect", "Unlink OANDA account"),
-    BotCommand("help",       "Show all commands"),
+CLAUDE_ONLY_COMMANDS = [          # everything else lives on the keyboard under the message box
+    BotCommand("start",   "Show the Midas keyboard"),
+    BotCommand("connect", "Link your OANDA account"),
 ]
 
 

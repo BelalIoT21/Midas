@@ -151,8 +151,8 @@ def account_screen(chat_id: str):
              "⚙️ <b>Claude rules</b>",
              f"Risk {CLAUDE_RISK_PCT * 100:g}% per trade  ·  min {CLAUDE_MIN_RR:g}R",
              f"Max {CLAUDE_MAX_OPEN} open  ·  {CLAUDE_MAX_PER_DAY} per day",
-             "\n/connect to switch account  ·  /disconnect to unlink"]
-    return "\n".join(lines), _kb([BACK])
+             "\n/connect to switch account"]
+    return "\n".join(lines), _kb([[B("🔌 Disconnect OANDA", callback_data="m:disc")], BACK])
 
 
 SCREENS = {"home": home_screen, "pos": positions_screen, "ideas": ideas_screen,
@@ -178,6 +178,15 @@ async def kb_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if action in SCREENS:
         text, kb = await asyncio.to_thread(SCREENS[action], chat_id)
         await update.message.reply_text(text, parse_mode="HTML", reply_markup=kb)
+    elif action == "disc":
+        await q.edit_message_text("Unlink this OANDA account from Midas? Open trades stay on OANDA.",
+                                  reply_markup=_kb([[B("✅ Yes, unlink", callback_data="m:discyes"),
+                                                     B("❌ No", callback_data="m:acct")]]))
+    elif action == "discyes":
+        from db.store import delete_oanda_account
+        ok = await asyncio.to_thread(delete_oanda_account, chat_id)
+        await q.edit_message_text("🔌 OANDA unlinked. /connect to link again." if ok
+                                  else "No OANDA account was linked.")
     elif action == "auto":
         from claude_ai import engine
         on = not engine.auto_enabled(chat_id)
@@ -240,6 +249,15 @@ async def menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     elif action == "cls":
         text, kb = confirm_close_screen(q.data.split(":", 2)[2])
         await q.edit_message_text(text, parse_mode="HTML", reply_markup=kb)
+    elif action == "disc":
+        await q.edit_message_text("Unlink this OANDA account from Midas? Open trades stay on OANDA.",
+                                  reply_markup=_kb([[B("✅ Yes, unlink", callback_data="m:discyes"),
+                                                     B("❌ No", callback_data="m:acct")]]))
+    elif action == "discyes":
+        from db.store import delete_oanda_account
+        ok = await asyncio.to_thread(delete_oanda_account, chat_id)
+        await q.edit_message_text("🔌 OANDA unlinked. /connect to link again." if ok
+                                  else "No OANDA account was linked.")
     elif action == "auto":
         from claude_ai import engine
         engine.set_auto(chat_id, not engine.auto_enabled(chat_id))
@@ -276,8 +294,7 @@ async def ask_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 def register(app) -> None:
-    for cmd in ("start", "menu", "help"):
-        app.add_handler(CommandHandler(cmd, menu_cmd))
+    app.add_handler(CommandHandler("start", menu_cmd))
     app.add_handler(CallbackQueryHandler(menu_button, pattern=r"^m:"))
     import re
     app.add_handler(MessageHandler(
