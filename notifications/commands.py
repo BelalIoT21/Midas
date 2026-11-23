@@ -628,7 +628,9 @@ def build_app() -> Application:
 
     if _STRAT == "claude":
         from notifications import claude_commands as cc
-        for cmd, fn in (("start", cc.only_help), ("help", cc.only_help), ("trade", cc.only_trade),
+        from notifications import claude_menu
+        claude_menu.register(app)
+        for cmd, fn in (("trade", cc.only_trade),
                         ("stop", cc.only_stop), ("status", cc.ideas_cmd), ("trades", cc.ideas_cmd),
                         ("account", account_cmd), ("disconnect", disconnect_cmd)):
             app.add_handler(CommandHandler(cmd, fn))

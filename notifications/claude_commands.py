@@ -242,6 +242,7 @@ def register(app) -> None:
 # ── Claude-only mode (MIDAS_STRATEGY=claude): Claude is the whole bot ─────────
 
 CLAUDE_ONLY_COMMANDS = [
+    BotCommand("menu",       "🏠 Open the Midas menu"),
     BotCommand("claude",     "Claude scans the charts for trades"),
     BotCommand("ideas",      "Claude trades and live OANDA status"),
     BotCommand("ask",        "Ask Claude about the market"),
