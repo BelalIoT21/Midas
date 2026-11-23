@@ -630,12 +630,8 @@ def build_app() -> Application:
         from notifications import claude_commands as cc
         from notifications import claude_menu
         claude_menu.register(app)
-        for cmd, fn in (("trade", cc.only_trade),
-                        ("stop", cc.only_stop), ("status", cc.ideas_cmd), ("trades", cc.ideas_cmd),
-                        ("account", account_cmd), ("disconnect", disconnect_cmd)):
-            app.add_handler(CommandHandler(cmd, fn))
         app.add_handler(connect_conv)
-        cc.register(app)
+        cc.register_callbacks(app)
         return app
 
     trend = _STRAT != "nowick"
