@@ -95,22 +95,36 @@ Apply this method to the OANDA bars you are given:
 
 {method}
 
-Submit your answer with the submit_ideas tool. Keep each reason to two sentences of plain English \
+ALWAYS answer by calling the submit_ideas tool exactly once (ideas may be an empty list); \
+do not reply with plain text. Keep each reason to two sentences of plain English \
 and the note to one line on the overall market. Instruments must be written like EUR_USD."""
 
 
 def _extract_json(text: str) -> dict:
-    m = re.search(r"\{.*\}", text, re.S)
-    if not m:
-        raise ClaudeError("Claude didn't return JSON")
-    return json.loads(m.group(0))
+    text = re.sub(r"```(?:json)?", "", text)
+    start = text.find("{")
+    while start != -1:                       # first balanced {...} that parses
+        depth = 0
+        for i in range(start, len(text)):
+            depth += {"{": 1, "}": -1}.get(text[i], 0)
+            if depth == 0:
+                try:
+                    return json.loads(text[start:i + 1])
+                except ValueError:
+                    break
+        start = text.find("{", start + 1)
+    if re.search(r"\bno (trade|setup|idea)s?\b", text, re.I):
+        return {"ideas": [], "note": text.strip()[:200]}
+    raise ClaudeError("Claude didn't return JSON")
 
 
 def propose(snapshots: list[dict], account_note: str) -> dict:
     system = _SYSTEM.format(min_rr=CLAUDE_MIN_RR, method=COMPACT_METHOD)
     user = account_note + "\n\nCharts:\n\n" + "\n\n".join(s["text"] for s in snapshots)
-    resp = _post({"max_tokens": 1500, "system": system, "tools": [_IDEAS_TOOL],
-                  "tool_choice": {"type": "tool", "name": "submit_ideas"},
+    # This model rejects a forced tool_choice, so offer the tool and ask for it;
+    # a plain-JSON reply is still parsed below as a fallback.
+    resp = _post({"max_tokens": 4000, "system": system, "tools": [_IDEAS_TOOL],
+                  "tool_choice": {"type": "auto"},
                   "messages": [{"role": "user", "content": user}]}, "scan")
     data = next((b.get("input") for b in resp.get("content", []) if b.get("type") == "tool_use"), None)
     if data is None:                       # shouldn't happen with a forced tool; fall back to text
