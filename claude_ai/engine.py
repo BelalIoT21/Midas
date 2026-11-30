@@ -260,9 +260,7 @@ def scan(chat_id: str, acct: dict, notify, send_buttons, manual: bool = False, f
                     (chat_id, time.time(), idea["instrument"], idea["side"], idea["entry"], idea["stop"],
                      idea["target"], idea["setup"], idea["reason"], idea["confidence"], json.dumps(odds)))
                 idea_id = cur.lastrowid
-            # Auto-trade only takes ideas the replay says have an edge; anything
-            # weaker still comes to you with buttons.
-            if autoapprove_enabled(chat_id) and odds.get("ok") and odds["exp_r"] > 0:
+            if autoapprove_enabled(chat_id):      # auto-trade: everything that passed the gates gets placed
                 result = approve(idea_id, chat_id, acct)
                 notify(_card(idea_id, idea, odds, nav, auto=True) + "\n\n🤖 <b>Auto-approved</b>\n" + result)
             else:
