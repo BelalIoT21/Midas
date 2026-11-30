@@ -84,6 +84,16 @@ def auto_enabled(chat_id: str) -> bool:
     return CLAUDE_AUTO if v not in ("on", "off") else v == "on"
 
 
+def autoapprove_enabled(chat_id: str) -> bool:
+    from db.store import get_bot_state
+    return get_bot_state(chat_id, "claude_autoapprove") == "on"
+
+
+def set_autoapprove(chat_id: str, on: bool) -> None:
+    from db.store import set_bot_state
+    set_bot_state(chat_id, "claude_autoapprove", "on" if on else "off")
+
+
 def set_auto(chat_id: str, on: bool) -> None:
     from db.store import set_bot_state
     set_bot_state(chat_id, "claude_auto", "on" if on else "off")
@@ -212,7 +222,12 @@ def scan(chat_id: str, acct: dict, notify, send_buttons, manual: bool = False, f
         try:
             out = analyst.propose(snaps, note)
         except Exception as exc:
+            logger.warning(f"[claude] scan failed: {exc!r}")
             notify(f"⚠️ Claude scan failed: {exc}")
+            return
+        if out.get("error"):
+            if manual:
+                notify(f"⚠️ {out['error']}")
             return
 
         by_instr = {s["instrument"]: s for s in snaps}
@@ -245,8 +260,12 @@ def scan(chat_id: str, acct: dict, notify, send_buttons, manual: bool = False, f
                     (chat_id, time.time(), idea["instrument"], idea["side"], idea["entry"], idea["stop"],
                      idea["target"], idea["setup"], idea["reason"], idea["confidence"], json.dumps(odds)))
                 idea_id = cur.lastrowid
-            send_buttons(_card(idea_id, idea, odds, nav), [[("✅ Approve", f"cl:ok:{idea_id}"),
-                                                             ("❌ Skip", f"cl:no:{idea_id}")]])
+            if autoapprove_enabled(chat_id):      # auto-trade: everything that passed the gates gets placed
+                result = approve(idea_id, chat_id, acct)
+                notify(_card(idea_id, idea, odds, nav, auto=True) + "\n\n🤖 <b>Auto-approved</b>\n" + result)
+            else:
+                send_buttons(_card(idea_id, idea, odds, nav), [[("✅ Approve", f"cl:ok:{idea_id}"),
+                                                                 ("❌ Skip", f"cl:no:{idea_id}")]])
             sent += 1
 
         if manual:      # scheduled scans stay quiet unless there's an idea to approve
@@ -260,7 +279,7 @@ def scan(chat_id: str, acct: dict, notify, send_buttons, manual: bool = False, f
         _scan_lock.release()
 
 
-def _card(idea_id: int, idea: dict, odds: dict, nav: float | None) -> str:
+def _card(idea_id: int, idea: dict, odds: dict, nav: float | None, auto: bool = False) -> str:
     arrow = "🟢 BUY" if idea["side"] == "BUY" else "🔴 SELL"
     lines = [
         f"🤖 <b>Claude trade idea #{idea_id}</b>",
@@ -282,7 +301,8 @@ def _card(idea_id: int, idea: dict, odds: dict, nav: float | None) -> str:
         ]
     else:
         lines += ["", f"⏳ Time Machine unavailable: {odds.get('why')}"]
-    lines += ["", f"Expires in {CLAUDE_IDEA_TTL_MIN} min. Nothing is placed unless you tap Approve."]
+    if not auto:
+        lines += ["", f"Expires in {CLAUDE_IDEA_TTL_MIN} min. Nothing is placed unless you tap Approve."]
     return "\n".join(lines)
 
 
