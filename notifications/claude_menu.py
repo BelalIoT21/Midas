@@ -20,12 +20,12 @@ BACK = [B("⬅️ Back", callback_data="m:home")]
 KB_BUTTONS = {
     "🔍 Scan": "scan", "📂 Positions": "pos", "💡 Ideas": "ideas",
     "💬 Ask Claude": "ask", "⏯ Scans on/off": "auto", "💸 Cost": "cost",
-    "👤 Account": "acct",
+    "👤 Account": "acct", "🤖 Auto-trade on/off": "autotrade",
 }
 REPLY_KB = ReplyKeyboardMarkup(
     [[KeyboardButton("🔍 Scan"), KeyboardButton("📂 Positions"), KeyboardButton("💡 Ideas")],
      [KeyboardButton("💬 Ask Claude"), KeyboardButton("⏯ Scans on/off"), KeyboardButton("💸 Cost")],
-     [KeyboardButton("👤 Account")]],
+     [KeyboardButton("👤 Account"), KeyboardButton("🤖 Auto-trade on/off")]],
     resize_keyboard=True, is_persistent=True, input_field_placeholder="Tap a button or ask Claude...")
 
 
@@ -65,6 +65,8 @@ def home_screen(chat_id: str):
         "",
         f"🤖 Auto-scans <b>{'ON' if auto else 'OFF'}</b>  ·  every {CLAUDE_SCAN_MINUTES} min, "
         f"{CLAUDE_SESSION_UTC} UTC" + ("" if engine.market_open() else "  ·  market closed"),
+        f"🤖 Auto-trade <b>{'ON' if engine.autoapprove_enabled(chat_id) else 'OFF'}</b>"
+        + ("  ·  trades placed without asking" if engine.autoapprove_enabled(chat_id) else "  ·  you approve each idea"),
         f"💡 Ideas today {len(today)}" + (f"  ·  ⏳ {pending} waiting for you" if pending else ""),
         f"💸 Claude today ${usage.spend(usage.today_start())['usd']:.2f}",
         f"\n🕒 {datetime.now(timezone.utc):%H:%M} UTC",
@@ -177,6 +179,11 @@ async def kb_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if action in SCREENS:
         text, kb = await asyncio.to_thread(SCREENS[action], chat_id)
         await update.message.reply_text(text, parse_mode="HTML", reply_markup=kb)
+    elif action == "aaon":
+        from claude_ai import engine
+        engine.set_autoapprove(chat_id, True)
+        await q.edit_message_text("🤖 Auto-trade <b>ON</b>. Claude's ideas will be placed automatically. "
+                                  "Tap 🤖 Auto-trade on/off to stop.", parse_mode="HTML")
     elif action == "disc":
         await q.edit_message_text("Unlink this OANDA account from Midas? Open trades stay on OANDA.",
                                   reply_markup=_kb([[B("✅ Yes, unlink", callback_data="m:discyes"),
@@ -192,6 +199,23 @@ async def kb_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         engine.set_auto(chat_id, on)
         await update.message.reply_text(f"🤖 Auto-scans <b>{'ON' if on else 'OFF'}</b>", parse_mode="HTML",
                                         reply_markup=REPLY_KB)
+    elif action == "autotrade":
+        from claude_ai import engine
+        if engine.autoapprove_enabled(chat_id):
+            engine.set_autoapprove(chat_id, False)
+            await update.message.reply_text("🤖 Auto-trade <b>OFF</b>. Ideas come with ✅/❌ buttons again.",
+                                            parse_mode="HTML", reply_markup=REPLY_KB)
+        else:
+            from config import CLAUDE_RISK_PCT, CLAUDE_MAX_OPEN, CLAUDE_MAX_PER_DAY, CLAUDE_DAILY_LOSS_PCT
+            await update.message.reply_text(
+                "🤖 <b>Turn on auto-trade?</b>\n\n"
+                "Every idea that passes the risk check and the Time Machine gets placed straight away, "
+                "without asking you. You'll get a message for each one.\n\n"
+                f"Limits stay on: {CLAUDE_RISK_PCT * 100:g}% risk per trade, max {CLAUDE_MAX_OPEN} open, "
+                f"{CLAUDE_MAX_PER_DAY} a day, stops for the day at -{CLAUDE_DAILY_LOSS_PCT * 100:g}%. "
+                "Practice account only.",
+                parse_mode="HTML",
+                reply_markup=_kb([[B("✅ Turn on", callback_data="m:aaon"), B("❌ Cancel", callback_data="m:home")]]))
     elif action == "ask":
         context.user_data["awaiting_ask"] = True
         await update.message.reply_text("💬 Type your question for Claude (e.g. <i>how's gold looking?</i>)",
@@ -218,12 +242,12 @@ def push_keyboard_once() -> None:
         return
     for acct in get_oanda_accounts():
         cid = str(acct["chat_id"])
-        if get_bot_state(cid, "reply_kb_v4") == "sent":
+        if get_bot_state(cid, "reply_kb_v5") == "sent":
             continue
         try:
             requests.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage", timeout=10, json={
                 "chat_id": cid, "text": "🥇 Midas is online", "reply_markup": REPLY_KB.to_dict()})
-            set_bot_state(cid, "reply_kb_v4", "sent")
+            set_bot_state(cid, "reply_kb_v5", "sent")
         except Exception as exc:
             logger.warning(f"[menu] keyboard push to {cid} failed: {exc!r}")
 
@@ -248,6 +272,11 @@ async def menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     elif action == "cls":
         text, kb = confirm_close_screen(q.data.split(":", 2)[2])
         await q.edit_message_text(text, parse_mode="HTML", reply_markup=kb)
+    elif action == "aaon":
+        from claude_ai import engine
+        engine.set_autoapprove(chat_id, True)
+        await q.edit_message_text("🤖 Auto-trade <b>ON</b>. Claude's ideas will be placed automatically. "
+                                  "Tap 🤖 Auto-trade on/off to stop.", parse_mode="HTML")
     elif action == "disc":
         await q.edit_message_text("Unlink this OANDA account from Midas? Open trades stay on OANDA.",
                                   reply_markup=_kb([[B("✅ Yes, unlink", callback_data="m:discyes"),
