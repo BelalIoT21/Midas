@@ -209,8 +209,8 @@ async def kb_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             from config import CLAUDE_RISK_PCT, CLAUDE_MAX_OPEN, CLAUDE_MAX_PER_DAY, CLAUDE_DAILY_LOSS_PCT
             await update.message.reply_text(
                 "🤖 <b>Turn on auto-trade?</b>\n\n"
-                "Every idea that passes the risk check and the Time Machine gets placed straight away, "
-                "without asking you. You'll get a message for each one.\n\n"
+                "Every idea Claude sends gets placed straight away, without asking you. "
+                "You'll get a message for each one.\n\n"
                 f"Limits stay on: {CLAUDE_RISK_PCT * 100:g}% risk per trade, max {CLAUDE_MAX_OPEN} open, "
                 f"{CLAUDE_MAX_PER_DAY} a day, stops for the day at -{CLAUDE_DAILY_LOSS_PCT * 100:g}%. "
                 "Practice account only.",
