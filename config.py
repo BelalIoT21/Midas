@@ -229,4 +229,6 @@ CLAUDE_BLOCK_NEGATIVE = os.getenv("CLAUDE_BLOCK_NEGATIVE", "true").lower() == "t
 CLAUDE_SESSION_UTC   = os.getenv("CLAUDE_SESSION_UTC", "7-20")       # London open → NY afternoon
 CLAUDE_PRICE_IN      = float(os.getenv("CLAUDE_PRICE_IN", "2"))       # $ per million input tokens
 CLAUDE_PRICE_OUT     = float(os.getenv("CLAUDE_PRICE_OUT", "10"))     # $ per million output tokens
+# Auto-trade default for chats that never touched the switch (the button still overrides)
+CLAUDE_AUTO_APPROVE  = os.getenv("CLAUDE_AUTO_APPROVE", "true").lower() == "true"
 CLAUDE_ALLOW_LIVE    = os.getenv("CLAUDE_ALLOW_LIVE", "false").lower() == "true"

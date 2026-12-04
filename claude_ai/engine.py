@@ -86,7 +86,9 @@ def auto_enabled(chat_id: str) -> bool:
 
 def autoapprove_enabled(chat_id: str) -> bool:
     from db.store import get_bot_state
-    return get_bot_state(chat_id, "claude_autoapprove") == "on"
+    from config import CLAUDE_AUTO_APPROVE
+    v = get_bot_state(chat_id, "claude_autoapprove")
+    return CLAUDE_AUTO_APPROVE if v not in ("on", "off") else v == "on"
 
 
 def set_autoapprove(chat_id: str, on: bool) -> None:
@@ -233,9 +235,12 @@ def scan(chat_id: str, acct: dict, notify, send_buttons, manual: bool = False, f
         by_instr = {s["instrument"]: s for s in snaps}
         sent = 0
         rejected = []
+        waiting = {r["instrument"] for r in _rows("chat_id=? AND status='pending' AND ts>?",
+                                                  (chat_id, time.time() - CLAUDE_IDEA_TTL_MIN * 60))}
         for idea in out["ideas"]:
-            if any(r["instrument"] == idea["instrument"] for r in open_now):
+            if any(r["instrument"] == idea["instrument"] for r in open_now) or idea["instrument"] in waiting:
                 continue
+            waiting.add(idea["instrument"])
             snap = by_instr[idea["instrument"]]
             spread = fetch_spread(acct_id, key, env, idea["instrument"])
             ok, why, idea = check_idea(idea, snap["price"], snap["atr_h1"], spread)
@@ -302,7 +307,8 @@ def _card(idea_id: int, idea: dict, odds: dict, nav: float | None, auto: bool = 
     else:
         lines += ["", f"⏳ Time Machine unavailable: {odds.get('why')}"]
     if not auto:
-        lines += ["", f"Expires in {CLAUDE_IDEA_TTL_MIN} min. Nothing is placed unless you tap Approve."]
+        lines += ["", f"Expires in {CLAUDE_IDEA_TTL_MIN} min. Nothing is placed unless you tap Approve.",
+                  "🤖 Auto-trade is <b>OFF</b>: tap 🤖 Auto-trade on/off to let Midas place these itself."]
     return "\n".join(lines)
 
 
