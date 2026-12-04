@@ -234,22 +234,25 @@ async def kb_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 def push_keyboard_once() -> None:
-    """After this deploy, give existing chats the keyboard once (no /start needed)."""
+    """On every startup: '🟢 Midas online' with the keyboard and current switches
+    (pairs with the '🔴 Midas stopped' message sent on shutdown)."""
     import requests
     from config import TELEGRAM_BOT_TOKEN
-    from db.store import get_oanda_accounts, get_bot_state, set_bot_state
+    from db.store import get_oanda_accounts
+    from claude_ai import engine
     if not TELEGRAM_BOT_TOKEN:
         return
     for acct in get_oanda_accounts():
         cid = str(acct["chat_id"])
-        if get_bot_state(cid, "reply_kb_v5") == "sent":
-            continue
         try:
+            text = (f"🟢 <b>Midas online</b>\n"
+                    f"Scans {'ON' if engine.auto_enabled(cid) else 'OFF'}  ·  "
+                    f"Auto-trade {'ON' if engine.autoapprove_enabled(cid) else 'OFF'}"
+                    + ("" if engine.market_open() else "  ·  market closed"))
             requests.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage", timeout=10, json={
-                "chat_id": cid, "text": "🥇 Midas is online", "reply_markup": REPLY_KB.to_dict()})
-            set_bot_state(cid, "reply_kb_v5", "sent")
+                "chat_id": cid, "text": text, "parse_mode": "HTML", "reply_markup": REPLY_KB.to_dict()})
         except Exception as exc:
-            logger.warning(f"[menu] keyboard push to {cid} failed: {exc!r}")
+            logger.warning(f"[menu] online message to {cid} failed: {exc!r}")
 
 
 async def _show(q, fn, *args) -> None:
